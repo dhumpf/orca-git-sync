@@ -256,8 +256,11 @@ class SyncTest(unittest.TestCase):
         self.assertGreater(sum(len(p) + 2 for p in paths), 16384)
         written = self.a.syncer.written(paths)
         self.assertEqual(sorted(written), sorted(paths))
-        # With core.autocrlf git writes CRLF, Orca saved LF.
-        self.assertEqual(written[paths[-1]].replace(b"\r\n", b"\n"), (self.a.presets / paths[-1]).read_bytes())
+        # Line ends depend on core.autocrlf and on how the test wrote the file.
+        self.assertEqual(
+            written[paths[-1]].replace(b"\r\n", b"\n"),
+            (self.a.presets / paths[-1]).read_bytes().replace(b"\r\n", b"\n"),
+        )
 
     def test_first_sync_joins_the_remote_history(self):
         self.a.save("filament", "Same", nozzle_temperature=["200"])
