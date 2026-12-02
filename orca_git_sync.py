@@ -148,6 +148,18 @@ def clip(text, limit):
     return text.encode()[:limit].decode(errors="ignore")
 
 
+def feed_pipe(fd, data):
+    """Write data to a pipe and close it. A reader that went away ends the write."""
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def commit_message(title, lines):
     """Title plus as many lines as fit in MSG_BYTES, then a count of the rest."""
     out = clip(title, LINE_BYTES).encode() + b"\n\n"
@@ -361,10 +373,10 @@ class Syncer:
             io_dir.mkdir(parents=True, exist_ok=True)
             out_path, err_path = io_dir / "stdout", io_dir / "stderr"
             read_fd, write_fd = os.pipe()
+            # A Windows pipe holds about 4 KB, so a thread feeds stdin while git reads it.
+            feeder = threading.Thread(target=feed_pipe, args=(write_fd, data), daemon=True)
+            feeder.start()
             try:
-                os.write(write_fd, data)
-                os.close(write_fd)
-                write_fd = None
                 # A new session has no terminal, so git cannot stop on a password prompt.
                 cwd = str(self.git_dir if name == "init" else self.run_dir)
                 with open(out_path, "wb") as out, open(err_path, "wb") as err:
@@ -383,9 +395,9 @@ class Syncer:
                     raise
                 raise GitError(GIT_MISSING) from None
             finally:
+                # Closing the read end ends a feeder that git left unread.
                 os.close(read_fd)
-                if write_fd is not None:
-                    os.close(write_fd)
+                feeder.join(5)
             proc = subprocess.CompletedProcess(argv, code, out_path.read_bytes(), err_path.read_bytes())
         if proc.returncode != 0 and XCRUN_MISSING in proc.stderr:
             raise GitError(GIT_MISSING)
