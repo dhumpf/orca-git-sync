@@ -3,11 +3,17 @@
 import json
 import os
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
 import fake_orca
 from helpers import Mac, bare_repo, isolate_home, preset, push_files, remote_file, remote_files, remote_log, tmpdir
+
+
+def portable(names):
+    """Windows refuses : * ? " < > | in file names, so those names only run elsewhere."""
+    return [n for n in names if sys.platform != "win32" or not set(n) & set(':*?"<>|')]
 
 
 class SyncTest(unittest.TestCase):
@@ -122,11 +128,11 @@ class SyncTest(unittest.TestCase):
         r = self.a.sync()
         self.assertClean(r)
         self.assertEqual(r.pulled, ["filament/PLA.json"])
-        on_disk = sorted(str(p.relative_to(self.a.presets)) for p in self.a.presets.rglob("*") if p.is_file())
+        on_disk = sorted(p.relative_to(self.a.presets).as_posix() for p in self.a.presets.rglob("*") if p.is_file())
         self.assertEqual(on_disk, ["filament/PLA.json"])
 
     def test_odd_preset_names_sync_and_delete(self):
-        names = ["-rf", "a b", "Ünïcode PLA", ":(glob)x", "[x]*?", "*"]
+        names = portable(["-rf", "a b", "Ünïcode PLA", ":(glob)x", "[x]*?", "*"])
         for n in names:
             self.a.save("filament", n, nozzle_temperature=["200"])
         nested = self.a.presets / "filament" / "sub" / "deep.json"
@@ -403,7 +409,7 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(victim.read_text(), "precious\n")
 
     def test_folder_named_like_a_preset_in_the_repo_is_not_written(self):
-        names = ["PLA [0.4] fast", "Ünïcødé spool", "a b", "*?["]
+        names = portable(["PLA [0.4] fast", "Ünïcødé spool", "a b", "*?["])
         push_files(
             self.tmp.name,
             self.remote,

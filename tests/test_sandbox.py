@@ -126,6 +126,7 @@ V040_TAIL = """# orca-git-sync: settings below are rewritten on every sync
 UPGRADE_CHILD = textwrap.dedent(
     """
     import json, os, subprocess, sys
+    from pathlib import Path
     sys.path[:0] = [{here!r}, {root!r}]
     from helpers import Mac, bare_repo, isolate_home, raw_git
     import fake_orca
@@ -145,7 +146,7 @@ UPGRADE_CHILD = textwrap.dedent(
     raw_git(a, "add", "process/Old.json")
     raw_git(a, "commit", "-q", "-m", "from 0.4.0")
     cfg = s.git_dir / "config"
-    cfg.write_text(cfg.read_text() + V040_TAIL.format(tree=a.presets, hooks=s.hooks_dir, url=remote))
+    cfg.write_text(cfg.read_text() + V040_TAIL.format(tree=Path(a.presets).as_posix(), hooks=Path(s.hooks_dir).as_posix(), url=Path(str(remote)).as_posix()))
     s.run_dir.mkdir(parents=True)
     (s.run_dir / ".git").write_text(f"gitdir: {{s.git_dir}}\\n")
 

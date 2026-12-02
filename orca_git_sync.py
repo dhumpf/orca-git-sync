@@ -22,7 +22,7 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import orca
 
@@ -548,15 +548,19 @@ class Syncer:
     @staticmethod
     def has_copy(rel, fresh):
         """A copy of rel among the paths this merge added, not one an older merge committed."""
-        p = Path(rel)
+        p = PurePosixPath(rel)
         start, end = f"{p.stem} (git conflict ", f"){p.suffix}"
-        return any(Path(c).parent == p.parent and Path(c).name.startswith(start) and c.endswith(end) for c in fresh)
+        return any(
+            PurePosixPath(c).parent == p.parent and PurePosixPath(c).name.startswith(start) and c.endswith(end)
+            for c in fresh
+        )
 
     def write_copy(self, rel, data):
-        p = Path(rel)
+        # Repo paths use / on every OS, so the copy matches what git lists.
+        p = PurePosixPath(rel)
         stamp = datetime.datetime.now().strftime("%Y-%m-%d %H%M")
         new_rel = str(p.with_name(f"{p.stem} (git conflict {stamp}){p.suffix}"))
-        old, new = p.stem, Path(new_rel).stem
+        old, new = p.stem, PurePosixPath(new_rel).stem
         try:
             doc = json.loads(data)
             for key in ("name", "print_settings_id", "printer_settings_id"):
