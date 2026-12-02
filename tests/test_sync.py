@@ -240,6 +240,27 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.a.read("filament", "Differs")["nozzle_temperature"], ["210"])
         self.assertEqual(self.a.files("machine"), ["Local only.json"])
 
+    def test_first_sync_stopped_mid_join_loses_nothing(self):
+        self.a.save("filament", "Differs", nozzle_temperature=["210"])
+        self.assertClean(self.a.sync())
+        self.b.save("filament", "Differs", nozzle_temperature=["190"])
+        real = self.b.syncer.merge_remote
+
+        def crash(*args, **kwargs):
+            real(*args, **kwargs)
+            raise OSError("stopped")
+
+        self.b.syncer.merge_remote = crash
+        self.assertIn("stopped", self.b.sync().error)
+        self.b.syncer.merge_remote = real
+        r = self.b.sync()
+        self.assertClean(r)
+        self.assertEqual(self.b.read("filament", "Differs")["nozzle_temperature"], ["210"])
+        kept = [n for n in self.b.files("filament") if n != "Differs.json"]
+        self.assertEqual(len(kept), 1, kept)
+        self.assertRegex(kept[0], r"^Differs \(git conflict .*\)\.json$")
+        self.assertIn('"190"', (self.b.presets / "filament" / kept[0]).read_text())
+
     def test_push_race_retries_without_force(self):
         self.a.save("filament", "A1", nozzle_temperature=["200"])
         self.a.sync()

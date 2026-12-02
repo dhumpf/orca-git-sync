@@ -605,17 +605,13 @@ class Syncer:
         local = self.snapshot()
         remote = self.blobs([f"{TRACK_REF}:{p}" for p in local])
         both = {p: remote[f"{TRACK_REF}:{p}"] for p in local if f"{TRACK_REF}:{p}" in remote}
-        for p in both:
-            src = self.work_tree / p
-            os.rename(src, src.with_name(src.name + ASIDE))
-        changed, _ = self.merge_remote()
+        # The copy is on disk before the original goes, so a crash at any step loses nothing.
         resolved = []
         for p, theirs in sorted(both.items()):
             if local[p] != theirs:
                 resolved.append((p, self.write_copy(p, local[p])))
-            aside = self.work_tree / (p + ASIDE)
-            if (self.work_tree / p).is_file():
-                aside.unlink()
+            (self.work_tree / p).unlink()
+        changed, _ = self.merge_remote()
         return [p for p in changed if local.get(p) != both.get(p, b"")], resolved
 
     def finish_merge(self, found, resume):
@@ -825,7 +821,8 @@ function save() {
   orca.saveConfig(cfg);
 }
 $('save').onclick = save;
-for (const el of fields) el.addEventListener('keydown', e => { if (e.key === 'Enter') save(); });
+// Enter that ends an IME composition only confirms the text.
+for (const el of fields) el.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) save(); });
 </script></body></html>"""
 
 WINDOW_UI = r"""<!doctype html><html><head><meta charset="utf-8"><style>

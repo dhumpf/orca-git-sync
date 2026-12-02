@@ -63,6 +63,32 @@ console.log(JSON.stringify(out));
         self.assertIn("not confirmed", states[3])
         self.assertEqual(states[4], "Saved.", "a late echo must still say Saved")
 
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_enter_that_ends_an_ime_composition_does_not_save(self):
+        with tmpdir() as tmp:
+            _, ogs = load_plugin(tmp)
+        script = re.search(r"<script>(.*)</script>", ogs.CONFIG_UI, re.S).group(1)
+        harness = """
+const els = {}, keys = [];
+let saves = 0;
+const el = id => els[id] || (els[id] = {id, textContent: '', value: '', addEventListener(t, f) { keys.push(f); }});
+const inputs = ['repo_url'].map(n => Object.assign(el(n), {name: n}));
+global.document = {getElementById: el, querySelectorAll: () => inputs};
+global.setTimeout = () => 0;
+global.clearTimeout = () => {};
+global.orca = {onConfig: cb => cb({}), saveConfig: () => { saves++; }};
+SCRIPT
+const press = e => keys.forEach(f => f(e));
+press({key: 'Enter', isComposing: true, keyCode: 229});
+press({key: 'Enter', isComposing: false, keyCode: 229});
+const duringIme = saves;
+press({key: 'Enter', isComposing: false, keyCode: 13});
+console.log(JSON.stringify([duringIme, saves]));
+""".replace("SCRIPT", script)
+        proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), [0, 1])
+
     def test_control_the_old_form_ui_fails_the_check(self):
         old = '<form id="f"><button type="submit">Save</button></form>'
         with self.assertRaises(AssertionError):
