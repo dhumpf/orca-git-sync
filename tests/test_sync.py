@@ -140,12 +140,14 @@ class SyncTest(unittest.TestCase):
         nested.write_text("{}")
         self.assertClean(self.a.sync())
         self.assertEqual(sorted(remote_files(self.remote)), sorted(f"filament/{n}.json" for n in names))
-        for n in ("-rf", "*"):
+        gone = [n for n in names if n in ("-rf", "*")]
+        kept = [n for n in names if n not in gone]
+        for n in gone:
             (self.a.presets / "filament" / f"{n}.json").unlink()
         self.assertClean(self.a.sync())
-        self.assertEqual(sorted(remote_files(self.remote)), sorted(f"filament/{n}.json" for n in names[1:5]))
+        self.assertEqual(sorted(remote_files(self.remote)), sorted(f"filament/{n}.json" for n in kept))
         self.assertClean(self.b.sync())
-        self.assertEqual(self.b.files("filament"), sorted(f"{n}.json" for n in names[1:5]))
+        self.assertEqual(self.b.files("filament"), sorted(f"{n}.json" for n in kept))
 
     def test_many_presets_in_one_sync(self):
         for i in range(300):
@@ -431,7 +433,7 @@ class SyncTest(unittest.TestCase):
         r = self.a.sync()
         self.assertClean(r)
         self.assertEqual(r.pulled, sorted(f"filament/{n}.json" for n in names))
-        on_disk = sorted(str(p.relative_to(self.a.presets)) for p in self.a.presets.rglob("*") if not p.is_dir())
+        on_disk = sorted(p.relative_to(self.a.presets).as_posix() for p in self.a.presets.rglob("*") if not p.is_dir())
         self.assertEqual(on_disk, sorted(f"filament/{n}.json" for n in names))
         self.assertFalse((self.a.presets / "filament" / "archive.json").exists())
 
