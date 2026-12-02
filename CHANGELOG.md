@@ -1,6 +1,20 @@
 # Changelog
 
-The section for a version becomes its GitHub release notes and its Orca Cloud changelog.
+The section for a version becomes its GitHub release notes and, as plain sentences, its Orca Cloud changelog. Keep each paragraph on one line and write each table cell as a sentence.
+
+## 0.4.2
+
+The Save button in the plugin config works on Windows, and a new install no longer overrides the repo on its first sync. Orca shows the config page in a sandbox without form permission, and WebView2 on Windows then drops a form submit before the page sees it, so Save did nothing there. macOS and Linux were not affected.
+
+| | |
+|---|---|
+| Config page | Save is a plain button now, Enter in a field saves too, except the Enter that confirms IME input. The page shows Saving, then Saved once Orca stored it. Without an answer from Orca within 3 s it says so, and Orca's own error shows in the Plugins window |
+| Preset folder | a Preset folder Orca blocks for plugins, such as one named `config`, `cert` or ending in `.ini`, stops the sync with a message that names the folder. Before, every sync failed with "denied path" |
+| Plugin config | a config that is not a JSON object stops the sync with a message. An empty config still means the defaults. Before, the plugin fell back to empty settings and said "no repo URL set" |
+| First sync | with no history yet and a repo that has presets, the plugin pulls first. The repo's version stays and a differing local preset becomes the `(git conflict ...)` copy. Before, it committed the local folder as a second root and kept every local preset, so switching to the Orca Cloud install brought back old settings and pushed a copy of each repo preset |
+| Offline first sync | commits nothing until the first pull works, so a later sync cannot start a second history |
+| Large merges | object reads are split by size, so a merge with long preset names stays under the stdin cap |
+| Tested | the config page in headless Chromium with Orca's sandbox. Windows itself is still untested, reports welcome |
 
 ## 0.4.1
 

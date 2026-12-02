@@ -5,7 +5,7 @@
 # name = "Git Sync"
 # description = "Sync user presets (printer, filament, process) through a git repo."
 # author = "Daniel Humpf"
-# version = "0.4.1"
+# version = "0.4.2"
 # ///
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Sync OrcaSlicer user presets through git. Pull on start, commit and push on save.
@@ -26,7 +26,7 @@ from pathlib import Path
 
 import orca
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 PRESET_DIRS = ("filament", "process", "machine")
 TRACK_REF = "refs/ogs/remote"
 GIT_TIMEOUT = 60
@@ -482,9 +482,14 @@ class Syncer:
     def blobs(self, names):
         """{name: content} for object names cat-file finds. Missing ones are left out."""
         names = [n for n in names if "\n" not in n]
-        result = {}
-        for i in range(0, len(names), 300):
-            chunk = names[i : i + 300]
+        result, chunks, size = {}, [[]], 0
+        for n in names:
+            if size + len(n.encode()) + 1 > 16384 and chunks[-1]:
+                chunks.append([])
+                size = 0
+            chunks[-1].append(n)
+            size += len(n.encode()) + 1
+        for chunk in filter(None, chunks):
             out = self.run("cat", stdin=("\n".join(chunk) + "\n").encode()).stdout
             pos = 0
             for name in chunk:
@@ -595,6 +600,20 @@ class Syncer:
         changed = sorted(p for p in after.keys() | before.keys() if after.get(p) != before.get(p))
         return changed, resolved
 
+    def join_remote(self):
+        """First pull of a clone with no history: the repo's preset wins, a differing local one becomes the copy."""
+        local = self.snapshot()
+        remote = self.blobs([f"{TRACK_REF}:{p}" for p in local])
+        both = {p: remote[f"{TRACK_REF}:{p}"] for p in local if f"{TRACK_REF}:{p}" in remote}
+        # The copy is on disk before the original goes, so a crash at any step loses nothing.
+        resolved = []
+        for p, theirs in sorted(both.items()):
+            if local[p] != theirs:
+                resolved.append((p, self.write_copy(p, local[p])))
+            (self.work_tree / p).unlink()
+        changed, _ = self.merge_remote()
+        return [p for p in changed if local.get(p) != both.get(p, b"")], resolved
+
     def finish_merge(self, found, resume):
         # Only regular preset files are written. Links, submodules and other paths go to take_remote.
         presets = {p: s for p, s in found.items() if is_preset(p) and all(m.startswith("100") for m, _ in s.values())}
@@ -650,6 +669,15 @@ class Syncer:
         self.put_back()
         if (self.git_dir / "MERGE_HEAD").exists():
             result.pulled, result.conflicts = self.merge_remote(resume=True)
+        if not self.has_head() and self.settings["repo_url"]:
+            try:
+                exists = self.fetch()
+            except GitError as e:
+                result.offline = True
+                result.error = f"{e}. Local presets are committed after the first pull"
+                return
+            if exists:
+                result.pulled, result.conflicts = self.join_remote()
         result.committed = self.commit_local()
         if not self.settings["repo_url"]:
             raise GitError("no repo URL set, open the plugin config")
@@ -696,11 +724,33 @@ class Syncer:
 # Orca host glue
 
 
-def data_dir():
-    parts = Path(__file__).resolve().parts
+# PluginAuditManager::is_denied_path_keyword in OrcaSlicer 2.5.0 to 2.5.3: whole parts below data_dir().
+DENIED_PARTS = ("secret", "secrets", "cert", "certs", "certificate", "certificates", "conf", "config")
+
+
+def denied_part(path, root):
+    """The first part of path below root that Orca refuses a plugin, or an empty string."""
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return ""
+    for part in rel.parts:
+        name = part.lower()
+        if name in DENIED_PARTS or name.endswith((".conf", ".ini")):
+            return part
+    return ""
+
+
+def data_root(path):
+    """Orca's data folder: everything above orca_plugins in the plugin file's path."""
+    parts = path.parts
     if "orca_plugins" not in parts:
         raise RuntimeError("install this file through the OrcaSlicer Plugins dialog")
-    return Path(*parts[: parts.index("orca_plugins")])
+    return type(path)(*parts[: parts.index("orca_plugins")])
+
+
+def data_dir():
+    return data_root(Path(__file__).resolve())
 
 
 def preset_folder(root, configured=""):
@@ -743,23 +793,36 @@ label span { display: block; margin-bottom: 3px; font-weight: 600; }
 input { width: 100%; box-sizing: border-box; padding: 5px; font: inherit; }
 small { color: GrayText; }
 </style></head><body>
-<form id="f">
+<div id="f">
 <label><span>Repo URL</span><input name="repo_url" placeholder="https://git.example.com/team/presets.git"></label>
 <label><span>Branch</span><input name="branch" placeholder="main"></label>
 <label><span>Username</span><input name="username"><small>The token goes to the system credential store from the Git Sync window, never into this config.</small></label>
 <label><span>Commit author name</span><input name="author_name" placeholder="OrcaSlicer"></label>
 <label><span>Commit author email</span><input name="author_email"></label>
 <label><span>Preset folder</span><input name="preset_folder" placeholder="auto"><small>Folder name under user/. Empty picks the one Orca loads.</small></label>
-<button type="submit">Save</button>
-</form><script>
-const f = document.getElementById('f');
-orca.onConfig(cfg => { for (const el of f.elements) if (el.name) el.value = cfg[el.name] || ''; });
-f.addEventListener('submit', e => {
-  e.preventDefault();
-  const cfg = {};
-  for (const el of f.elements) if (el.name) cfg[el.name] = el.value.trim();
-  orca.saveConfig(cfg);
+<button type="button" id="save">Save</button> <small id="msg"></small>
+</div><script>
+// No form: Orca sandboxes this page without allow-forms, and WebView2 then never fires submit.
+const $ = id => document.getElementById(id);
+const fields = [...document.querySelectorAll('input[name]')];
+// Orca sends the stored config back only after a save that worked.
+let awaiting = false, timer = 0;
+orca.onConfig(cfg => {
+  for (const el of fields) el.value = cfg[el.name] || '';
+  if (awaiting) { awaiting = false; clearTimeout(timer); $('msg').textContent = 'Saved.'; }
 });
+function save() {
+  const cfg = {};
+  for (const el of fields) cfg[el.name] = el.value.trim();
+  awaiting = true;
+  clearTimeout(timer);
+  $('msg').textContent = 'Saving';
+  timer = setTimeout(() => { $('msg').textContent = 'Orca has not confirmed the save yet. Check the message in the Plugins window.'; }, 3000);
+  orca.saveConfig(cfg);
+}
+$('save').onclick = save;
+// Enter that ends an IME composition only confirms the text.
+for (const el of fields) el.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) save(); });
 </script></body></html>"""
 
 WINDOW_UI = r"""<!doctype html><html><head><meta charset="utf-8"><style>
@@ -806,10 +869,16 @@ class GitSync(orca.script.ScriptPluginCapabilityBase):
         return dict(DEFAULT_CONFIG)
 
     def settings(self):
-        try:
-            return {**DEFAULT_CONFIG, **json.loads(self.get_config())}
-        except (ValueError, TypeError):
+        text = self.get_config()
+        if text is None or (isinstance(text, str) and not text.strip()):
             return dict(DEFAULT_CONFIG)
+        try:
+            cfg = json.loads(text)
+        except (ValueError, TypeError) as e:
+            raise GitError(f"plugin config is not readable ({e}), save it again in the plugin config") from None
+        if not isinstance(cfg, dict):
+            raise GitError("plugin config is not a JSON object, save it again in the plugin config")
+        return {**DEFAULT_CONFIG, **cfg}
 
     def remember_storage(self):
         # Orca 2.5.0 answers storage() only inside a plugin callback, so every callback caches it for the workers.
@@ -821,7 +890,17 @@ class GitSync(orca.script.ScriptPluginCapabilityBase):
     def make_syncer(self):
         cfg = self.settings()
         storage = self.storage_dir or Path(orca.host.plugin.storage())
-        work = preset_folder(data_dir(), cfg["preset_folder"])
+        root = data_dir()
+        work = preset_folder(root, cfg["preset_folder"])
+        for path in (work, storage):
+            part = denied_part(path, root)
+            if part:
+                fix = (
+                    "Pick another Preset folder"
+                    if path == work
+                    else "This is the plugin's own folder, please report it"
+                )
+                raise GitError(f"Orca blocks plugins from {path} because of the folder name '{part}'. {fix}")
         return Syncer(work, storage / f"git-{work.name}", cfg, hooks_dir=storage / "no-hooks")
 
     def run_sync(self, startup=False, wait=0.0):

@@ -12,6 +12,7 @@ Status: for OrcaSlicer 2.5 and later (the plugin API is still experimental). Run
 | You save a preset | commit and push, 2 s after the last save |
 | Orca quits | same as start |
 | Run the Git Sync script action, then Sync now | same as start |
+| First sync of a new install into a repo that already has presets | the repo's version stays. A local preset that differs is saved as `<name> (git conflict <date time>)`. Local presets the repo lacks are added. If the repo cannot be reached, nothing is committed until the first pull works |
 | Both sides changed one preset | your version stays, the other one is saved next to it as `<name> (git conflict <date time>)`. A notification tells you. Pick one and delete the other |
 | One side deleted, the other edited | the edit wins, nothing is lost |
 | Both sides changed a file that is not a preset | the repo's version wins. The file is not written to your preset folder |
@@ -94,9 +95,22 @@ Your global git hooks, commit signing, credential helpers and HTTP redirects are
 | If you keep editing a preset after a pull without restarting, your next save overwrites the pulled version | Orca still has the old copy in memory. Git history keeps both |
 | Printer presets can hold print host API keys. They go into the repo | keep the repo private |
 | Orca Cloud preset sync and this plugin can both write the same folder | use one or the other per account |
-| Windows is untested | macOS and Linux are tested, Windows uses Git for Windows and its Credential Manager |
+| Windows is untested | see [Windows and portable](#windows-and-portable) |
 | Linux without libsecret keeps the token in memory only | install `git-credential-libsecret` to keep it across logins |
 | A repo URL that redirects does not sync | redirects are not followed, so a token never goes to another address. Set the final URL, often the one ending in `.git` |
+
+## Windows and portable
+
+| Item | State |
+|---|---|
+| Tested | macOS and Linux in Orca 2.5.0. The config page also in headless Chromium, the engine behind WebView2, with Orca's sandbox. Windows itself is not tested yet |
+| Config Save before 0.4.2 | does nothing on Windows. Update to 0.4.2 or later |
+| Where the config lives | Orca stores it, not the plugin: `orca_plugins/config.json` in Orca's data folder. If Orca cannot write it, the Plugins window shows its own error |
+| Portable Orca | keeps its data in the `data_dir` folder next to the OrcaSlicer program when that folder exists, else in `%APPDATA%\OrcaSlicer`. The plugin finds that folder from its own install path, so both work |
+| Folder names | Orca blocks plugins from any folder below its data folder named `config`, `conf`, `cert`, `certs`, `certificate`, `certificates`, `secret` or `secrets`, or ending in `.conf` or `.ini`. Folders above it, such as `D:\config\OrcaSlicer\data_dir`, are fine |
+| git | Git for Windows in `C:\Program Files\Git` or on `PATH`. Without it the sync says "git was not found" |
+| Token | stored by Git Credential Manager, which comes with Git for Windows |
+| Report a problem | send the plugin version, the Orca version, the error text, and `sync.log` from the plugin's folder under `orca_plugins\plugin_data` in Orca's data folder. It holds sync summaries and git errors, no token |
 
 ## Develop
 
@@ -109,9 +123,11 @@ Your global git hooks, commit signing, credential helpers and HTTP redirects are
 
 `make release` runs locally first and stops before anything is published when the tag is not `vX.Y.Z`, does not match the version in the file, or `CHANGELOG.md` has no section for it. CI runs lint, the tests and the version and changelog checks on every pull request.
 
-Publishing the release starts `publish-orcacloud.yml`. It checks again, attaches `orca_git_sync.py`, the zip and `orca_git_sync_any.py`, and sends the release to Orca Cloud with the release notes as the changelog. A pre-release gets its files but does not go to Orca Cloud.
+Publishing the release starts `publish-orcacloud.yml`. It checks again, attaches `orca_git_sync.py`, the zip and `orca_git_sync_any.py`, and sends the release to Orca Cloud with `dist/orcacloud-notes.md` as the changelog. The GitHub release body is not used there. A pre-release gets its files but does not go to Orca Cloud.
 
 Promoting that pre-release to a full release later does not send it to Orca Cloud either. GitHub fires `released` then, and the workflow only listens for `published`. To ship that version, bump it and cut a new normal release.
+
+Orca Cloud shows a changelog as raw text, without Markdown. `make release` turns the `CHANGELOG.md` section into plain sentences: a table row becomes `Label: text.`, code marks, bold and link syntax go, and it stops when a `|` would be left. Write each table cell and each paragraph line as a full sentence so the Orca Cloud text reads well. A changelog already on Orca Cloud can only be changed for the current version, in Edit plugin on the website.
 
 ## Credit and license
 

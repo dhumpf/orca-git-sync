@@ -94,16 +94,14 @@ jobs:
         run: make release
 
       # As in the Orca Cloud wiki, "Publish from GitHub". Auth is GitHub OIDC, no secret.
-      # Changelog: the release body, else the CHANGELOG.md section, cut at 4000 characters.
+      # Changelog: the CHANGELOG.md section as plain sentences, cut at 4000 characters.
+      # Orca Cloud shows Markdown raw, so the release body with its tables is not used.
       - name: Publish release to OrcaCloud
         run: |
           set -euo pipefail
-          changelog="$(jq -r '.release.body // "" | .[0:4000]' "$GITHUB_EVENT_PATH")"
+          changelog="$(jq -Rrs '.[0:4000]' dist/orcacloud-notes.md)"
           if [ -z "${changelog//[[:space:]]/}" ]; then
-            changelog="$(jq -Rrs '.[0:4000]' dist/release-notes.md)"
-          fi
-          if [ -z "${changelog//[[:space:]]/}" ]; then
-            echo "Empty changelog: no release body and no dist/release-notes.md" >&2
+            echo "Empty changelog: dist/orcacloud-notes.md has no text" >&2
             exit 1
           fi
           oidc_token="$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \

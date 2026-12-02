@@ -27,11 +27,18 @@ test: ## Run the unit and two-Mac sync tests (needs git, no Orca)
 	$(PYTHON) -m unittest discover -s tests -v
 
 .PHONY: lint
-lint: ## Ruff, plus no em dashes or semicolons in prose
+lint: lint-prose ## Ruff, plus no em dashes or semicolons in prose
 	$(VENV)/bin/ruff check .
 	$(VENV)/bin/ruff format --check .
-	@grep -n $$'\xe2\x80\x94' README.md CHANGELOG.md orca_git_sync.py tests/*.py ; test $$? -eq 1
-	@grep -n ';' README.md CHANGELOG.md ; test $$? -eq 1
+
+PROSE_FILES := README.md CHANGELOG.md orca_git_sync.py tests/*.py scripts/*.py
+FLOW_FILES := $(wildcard .github/workflows/*.yml .forgejo/workflows/*.yml)
+
+.PHONY: lint-prose
+lint-prose: ## No em dashes, and no semicolons in prose or workflow comments
+	@grep -n $$'\xe2\x80\x94' $(PROSE_FILES) $(FLOW_FILES) ; test $$? -eq 1
+	@grep -n ';' README.md CHANGELOG.md scripts/*.py ; test $$? -eq 1
+	@grep -nE '^[[:space:]]*#.*;' $(FLOW_FILES) ; test $$? -eq 1
 
 .PHONY: ci
 ci: setup ## What CI runs: setup, then lint, test, release build in order
@@ -61,10 +68,11 @@ version-check: ## Fail unless the plugin header, VERSION and TAG (env, vX.Y.Z) a
 	  test "$$tag" = "v$(VERSION)" || { echo "tag $$tag does not match v$(VERSION)" >&2; exit 1; }
 
 .PHONY: release
-release: version-check build ## Build dist/ plus release notes from CHANGELOG.md (CI runs it on a published release)
+release: version-check build ## Build dist/, the GitHub release notes and the plain Orca Cloud changelog from CHANGELOG.md
 	awk -v v="$(VERSION)" '/^## /{f=($$2==v); next} f{b=b $$0 "\n"} END{sub(/^\n+/,"",b); sub(/\n+$$/,"\n",b); printf "%s", b}' CHANGELOG.md > $(DIST)/notes.md
 	@test -s $(DIST)/notes.md || { echo "CHANGELOG.md has no section for $(VERSION)"; exit 1; }
 	{ cat $(DIST)/notes.md; printf '\nInstall: download `orca_git_sync.py`, Orca > Plugins > Browse plugins > Install local plugin. With an Orca Cloud account: Browse plugins, search Git Sync, Subscribe.\n'; } > $(DIST)/release-notes.md
+	$(PYTHON) scripts/plain_notes.py < $(DIST)/notes.md > $(DIST)/orcacloud-notes.md
 
 ##@ Housekeeping
 

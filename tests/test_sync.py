@@ -204,6 +204,62 @@ class SyncTest(unittest.TestCase):
         self.assertClean(r)
         self.assertEqual(len(r.conflicts), 1)
         self.assertEqual(len(self.b.files("filament")), 2)
+        self.assertEqual(self.b.read("filament", "TPU")["nozzle_temperature"], ["220"])
+        self.assertIn('"230"', (self.b.presets / r.conflicts[0][1]).read_text())
+
+    def test_first_sync_joins_the_remote_history(self):
+        self.a.save("filament", "Same", nozzle_temperature=["200"])
+        self.a.save("filament", "Differs", nozzle_temperature=["210"])
+        self.a.save("process", "Repo only", layer_height="0.2")
+        self.assertClean(self.a.sync())
+        self.b.save("filament", "Same", nozzle_temperature=["200"])
+        self.b.save("filament", "Differs", nozzle_temperature=["190"])
+        self.b.save("machine", "Local only", bed_temperature="60")
+
+        r = self.b.sync()
+        self.assertClean(r)
+        self.assertTrue(r.pushed)
+        self.assertEqual([p for p, _ in r.conflicts], ["filament/Differs.json"])
+        copy = r.conflicts[0][1]
+        self.assertEqual(self.b.read("filament", "Differs")["nozzle_temperature"], ["210"])
+        self.assertEqual(json.loads((self.b.presets / copy).read_text())["nozzle_temperature"], ["190"])
+        self.assertEqual(sorted(r.pulled), ["filament/Differs.json", "process/Repo only.json"])
+        self.assertEqual(self.b.files("process"), ["Repo only.json"])
+        self.assertEqual(self.b.files("machine"), ["Local only.json"])
+        left = [n for d in ("filament", "process", "machine") for n in self.b.files(d) if n.endswith(".ogs-aside")]
+        self.assertEqual(left, [])
+
+        roots = subprocess.run(
+            ["git", "--git-dir", str(self.remote), "rev-list", "--max-parents=0", "main"],
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        self.assertEqual(len(roots), 1, "first sync added a second root commit")
+        r = self.a.sync()
+        self.assertClean(r)
+        self.assertEqual(self.a.read("filament", "Differs")["nozzle_temperature"], ["210"])
+        self.assertEqual(self.a.files("machine"), ["Local only.json"])
+
+    def test_first_sync_stopped_mid_join_loses_nothing(self):
+        self.a.save("filament", "Differs", nozzle_temperature=["210"])
+        self.assertClean(self.a.sync())
+        self.b.save("filament", "Differs", nozzle_temperature=["190"])
+        real = self.b.syncer.merge_remote
+
+        def crash(*args, **kwargs):
+            real(*args, **kwargs)
+            raise OSError("stopped")
+
+        self.b.syncer.merge_remote = crash
+        self.assertIn("stopped", self.b.sync().error)
+        self.b.syncer.merge_remote = real
+        r = self.b.sync()
+        self.assertClean(r)
+        self.assertEqual(self.b.read("filament", "Differs")["nozzle_temperature"], ["210"])
+        kept = [n for n in self.b.files("filament") if n != "Differs.json"]
+        self.assertEqual(len(kept), 1, kept)
+        self.assertRegex(kept[0], r"^Differs \(git conflict .*\)\.json$")
+        self.assertIn('"190"', (self.b.presets / "filament" / kept[0]).read_text())
 
     def test_push_race_retries_without_force(self):
         self.a.save("filament", "A1", nozzle_temperature=["200"])
@@ -220,12 +276,27 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.b.files("filament"), ["A1.json", "A2.json", "B1.json"])
 
     def test_unreachable_remote_keeps_local_commit(self):
+        self.a.save("filament", "PLA", nozzle_temperature=["205"])
+        self.assertClean(self.a.sync())
+        self.a.syncer.settings["repo_url"] = self.tmp.name + "/missing.git"
+        self.a.save("filament", "PLA", nozzle_temperature=["210"])
+        r = self.a.sync()
+        self.assertTrue(r.offline)
+        self.assertIn("push next time", r.error)
+        self.assertEqual(r.committed, ["filament/PLA.json"])
+        self.a.syncer.settings["repo_url"] = str(self.remote)
+        r = self.a.sync()
+        self.assertClean(r)
+        self.assertTrue(r.pushed)
+        self.assertEqual(len(remote_log(self.remote)), 2)
+
+    def test_unreachable_remote_on_first_sync_commits_nothing(self):
         self.a.syncer.settings["repo_url"] = self.tmp.name + "/missing.git"
         self.a.save("filament", "PLA", nozzle_temperature=["205"])
         r = self.a.sync()
         self.assertTrue(r.offline)
-        self.assertIn("push next time", r.error)
-        self.assertTrue(self.a.syncer.has_head())
+        self.assertIn("after the first pull", r.error)
+        self.assertFalse(self.a.syncer.has_head())
         self.a.syncer.settings["repo_url"] = str(self.remote)
         r = self.a.sync()
         self.assertClean(r)
