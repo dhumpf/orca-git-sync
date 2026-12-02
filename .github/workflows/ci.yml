@@ -43,9 +43,5 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install playwright==1.65.3
-      # Its own step first, so the tracebacks print even if a later test hangs.
-      - run: python -m unittest -v test_git_missing test_merge.MergeTest test_windows
-        working-directory: tests
-        continue-on-error: true
       # A hang dumps every thread's stack and exits, instead of running until the job limit.
       - run: python -c "import faulthandler, unittest; faulthandler.dump_traceback_later(600, exit=True); unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests', '-v'])"

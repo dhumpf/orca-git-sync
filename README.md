@@ -95,7 +95,7 @@ Your global git hooks, commit signing, credential helpers and HTTP redirects are
 | If you keep editing a preset after a pull without restarting, your next save overwrites the pulled version | Orca still has the old copy in memory. Git history keeps both |
 | Printer presets can hold print host API keys. They go into the repo | keep the repo private |
 | Orca Cloud preset sync and this plugin can both write the same folder | use one or the other per account |
-| Windows is untested | see [Windows and portable](#windows-and-portable) |
+| Windows is tested in CI, not yet confirmed in Orca on Windows | see [Windows and portable](#windows-and-portable). Reports welcome |
 | Linux without libsecret keeps the token in memory only | install `git-credential-libsecret` to keep it across logins |
 | A repo URL that redirects does not sync | redirects are not followed, so a token never goes to another address. Set the final URL, often the one ending in `.git` |
 
@@ -103,8 +103,9 @@ Your global git hooks, commit signing, credential helpers and HTTP redirects are
 
 | Item | State |
 |---|---|
-| Tested | macOS and Linux in Orca 2.5.0. The config page also in headless Chromium, the engine behind WebView2, with Orca's sandbox. Windows itself is not tested yet |
+| Tested | macOS and Linux in Orca 2.5.0. Every change runs the tests on Windows too, and the config page in Microsoft Edge, the engine behind WebView2, with Orca's sandbox. Orca itself on Windows is not confirmed yet |
 | Config Save before 0.4.2 | does nothing on Windows. Update to 0.4.2 or later |
+| Before 0.4.3 | a large sync can hang, and presets with Windows line endings make needless `(git conflict ...)` copies. Update to 0.4.3 or later |
 | Where the config lives | Orca stores it, not the plugin: `orca_plugins/config.json` in Orca's data folder. If Orca cannot write it, the Plugins window shows its own error |
 | Portable Orca | keeps its data in the `data_dir` folder next to the OrcaSlicer program when that folder exists, else in `%APPDATA%\OrcaSlicer`. The plugin finds that folder from its own install path, so both work |
 | Folder names | Orca blocks plugins from any folder below its data folder named `config`, `conf`, `cert`, `certs`, `certificate`, `certificates`, `secret` or `secrets`, or ending in `.conf` or `.ini`. Folders above it, such as `D:\config\OrcaSlicer\data_dir`, are fine |
