@@ -213,6 +213,15 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.b.read("filament", "TPU")["nozzle_temperature"], ["220"])
         self.assertIn('"230"', (self.b.presets / r.conflicts[0][1]).read_text())
 
+    def test_first_sync_reads_crlf_as_the_same_preset(self):
+        self.a.save("filament", "Same", nozzle_temperature=["200"])
+        self.assertClean(self.a.sync())
+        crlf = preset("filament", "Same", nozzle_temperature=["200"]).replace("\n", "\r\n")
+        (self.b.presets / "filament" / "Same.json").write_bytes(crlf.encode())
+        r = self.b.sync()
+        self.assertClean(r)
+        self.assertEqual(r.conflicts, [])
+
     def test_first_sync_joins_the_remote_history(self):
         self.a.save("filament", "Same", nozzle_temperature=["200"])
         self.a.save("filament", "Differs", nozzle_temperature=["210"])

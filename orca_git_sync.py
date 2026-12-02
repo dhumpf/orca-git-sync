@@ -148,6 +148,13 @@ def clip(text, limit):
     return text.encode()[:limit].decode(errors="ignore")
 
 
+def same_text(a, b):
+    """Equal bytes, or equal once CRLF line ends read as LF. Orca and git on Windows may write CRLF."""
+    if a is None or b is None:
+        return a == b
+    return a == b or a.replace(b"\r\n", b"\n") == b.replace(b"\r\n", b"\n")
+
+
 def feed_pipe(fd, data):
     """Write data to a pipe and close it. A reader that went away ends the write."""
     try:
@@ -624,11 +631,11 @@ class Syncer:
         # The copy is on disk before the original goes, so a crash at any step loses nothing.
         resolved = []
         for p, theirs in sorted(both.items()):
-            if local[p] != theirs:
+            if not same_text(local[p], theirs):
                 resolved.append((p, self.write_copy(p, local[p])))
             (self.work_tree / p).unlink()
         changed, _ = self.merge_remote()
-        return [p for p in changed if local.get(p) != both.get(p, b"")], resolved
+        return [p for p in changed if not same_text(local.get(p), both.get(p, b""))], resolved
 
     def finish_merge(self, found, resume):
         # Only regular preset files are written. Links, submodules and other paths go to take_remote.
@@ -650,7 +657,11 @@ class Syncer:
                 target = self.work_tree / path
                 disk = target.read_bytes() if target.is_file() and not target.is_symlink() else None
                 # A file saved while the merge was open differs from all the merge left behind.
-                edited = resume and disk is not None and disk not in (data.get(f":{path}"), ours, theirs)
+                edited = (
+                    resume
+                    and disk is not None
+                    and not any(same_text(disk, x) for x in (data.get(f":{path}"), ours, theirs))
+                )
                 keep = disk if edited else (ours if ours is not None else theirs)
                 if not edited and keep is not None:
                     self.write(path, keep)
