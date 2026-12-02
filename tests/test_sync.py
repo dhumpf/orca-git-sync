@@ -247,6 +247,18 @@ class SyncTest(unittest.TestCase):
         self.assertClean(self.b.sync())
         self.assertEqual(path.read_bytes(), crlf, "the local preset is back after the retry")
 
+    def test_written_reads_more_paths_than_one_stdin_holds(self):
+        names = [f"{i:03d} " + "x" * 90 for i in range(200)]
+        for n in names:
+            self.a.save("filament", n, nozzle_temperature=["200"])
+        self.assertClean(self.a.sync())
+        paths = [f"filament/{n}.json" for n in names]
+        self.assertGreater(sum(len(p) + 2 for p in paths), 16384)
+        written = self.a.syncer.written(paths)
+        self.assertEqual(sorted(written), sorted(paths))
+        # With core.autocrlf git writes CRLF, Orca saved LF.
+        self.assertEqual(written[paths[-1]].replace(b"\r\n", b"\n"), (self.a.presets / paths[-1]).read_bytes())
+
     def test_first_sync_joins_the_remote_history(self):
         self.a.save("filament", "Same", nozzle_temperature=["200"])
         self.a.save("filament", "Differs", nozzle_temperature=["210"])

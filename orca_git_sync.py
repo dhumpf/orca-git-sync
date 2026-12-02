@@ -158,6 +158,20 @@ def same_text(a, b):
     return a == b or a.replace(b"\r\n", b"\n") == b.replace(b"\r\n", b"\n")
 
 
+def chunked(lines, limit=16384):
+    """Lists of lines whose newline-joined bytes stay within limit, the stdin cap of run()."""
+    chunk, size = [], 0
+    for line in lines:
+        n = len(line.encode()) + 1
+        if chunk and size + n > limit:
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(line)
+        size += n
+    if chunk:
+        yield chunk
+
+
 def feed_pipe(fd, data):
     """Write data to a pipe and close it. A reader that went away ends the write."""
     try:
@@ -503,15 +517,8 @@ class Syncer:
 
     def blobs(self, names):
         """{name: content} for object names cat-file finds. Missing ones are left out."""
-        names = [n for n in names if "\n" not in n]
-        result, chunks, size = {}, [[]], 0
-        for n in names:
-            if size + len(n.encode()) + 1 > 16384 and chunks[-1]:
-                chunks.append([])
-                size = 0
-            chunks[-1].append(n)
-            size += len(n.encode()) + 1
-        for chunk in filter(None, chunks):
+        result = {}
+        for chunk in chunked(n for n in names if "\n" not in n):
             out = self.run("cat", stdin=("\n".join(chunk) + "\n").encode()).stdout
             pos = 0
             for name in chunk:
@@ -531,7 +538,9 @@ class Syncer:
         paths = [p for p in paths if "\n" not in p]
         if not paths:
             return {}
-        heads = self.run("oids", stdin="".join(f":{p}\n" for p in paths).encode()).stdout.splitlines()
+        heads = []
+        for chunk in chunked(f":{p}" for p in paths):
+            heads += self.run("oids", stdin=("\n".join(chunk) + "\n").encode()).stdout.splitlines()
         result = {}
         for path, head in zip(paths, heads, strict=False):
             oid, _, kind = head.decode().partition(" ")
