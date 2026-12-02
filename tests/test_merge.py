@@ -194,6 +194,34 @@ class MergeTest(unittest.TestCase):
         self.assertIn('"245"', remote_file(self.remote, copy))
         self.assertSettled()
 
+    def test_resume_keeps_a_save_of_the_merge_result_in_other_line_ends(self):
+        fill = {f"k{i}": str(i) for i in range(8)}
+        self.local_commit({"filament/PETG.json": preset("filament", "PETG", a="0", **fill, z="0")})
+        push_files(self.tmp.name, self.remote, {"filament/PETG.json": preset("filament", "PETG", a="0", **fill, z="0")})
+        raw_git(self.a, "fetch", "-q", str(self.remote), "+refs/heads/main:refs/ogs/remote")
+        raw_git(self.a, "merge", "-q", "refs/ogs/remote")
+        self.local_commit(
+            {"filament/PLA.info": "local ids\n", "filament/PETG.json": preset("filament", "PETG", a="1", **fill, z="0")}
+        )
+        push_files(
+            self.tmp.name,
+            self.remote,
+            {"filament/PETG.json": preset("filament", "PETG", a="2", **fill, z="9")},
+            delete=["filament/PLA.info"],
+        )
+        s = self.a.syncer
+        s.ensure_repo()
+        s.fetch()
+        s.run("merge", check=False)
+        self.assertTrue((s.git_dir / "MERGE_HEAD").exists())
+        target = self.a.presets / "filament" / "PETG.json"
+        merged = target.read_bytes()
+        # Orca saves the merged settings on purpose, with the other line ends than git wrote.
+        lf = merged.replace(b"\r\n", b"\n")
+        target.write_bytes(lf.replace(b"\n", b"\r\n") if merged == lf else lf)
+        self.assertClean(self.a.sync())
+        self.assertEqual((self.a.read("filament", "PETG")["a"], self.a.read("filament", "PETG")["z"]), ("1", "9"))
+
     def test_resume_after_a_crash_before_the_write_keeps_your_version(self):
         fill = {f"k{i}": str(i) for i in range(8)}
         self.local_commit({"filament/PETG.json": preset("filament", "PETG", a="0", **fill, z="0")})

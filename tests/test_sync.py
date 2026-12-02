@@ -28,6 +28,11 @@ class SyncTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def ogs_error(self, text):
+        import orca_git_sync
+
+        return orca_git_sync.GitError(text)
+
     def assertClean(self, result):
         self.assertEqual(result.error, "", result.error)
 
@@ -223,6 +228,24 @@ class SyncTest(unittest.TestCase):
         r = self.b.sync()
         self.assertClean(r)
         self.assertEqual(r.conflicts, [])
+
+    def test_crlf_preset_survives_a_first_sync_that_stops(self):
+        self.a.save("filament", "Same", nozzle_temperature=["200"])
+        self.assertClean(self.a.sync())
+        crlf = preset("filament", "Same", nozzle_temperature=["200"]).replace("\n", "\r\n").encode()
+        path = self.b.presets / "filament" / "Same.json"
+        path.write_bytes(crlf)
+        real = self.b.syncer.merge_remote
+
+        def crash(*a, **kw):
+            raise self.ogs_error("merge stopped")
+
+        self.b.syncer.merge_remote = crash
+        self.assertNotEqual(self.b.sync().error, "")
+        self.b.syncer.merge_remote = real
+        push_files(self.tmp.name, self.remote, {}, delete=["filament/Same.json"])
+        self.assertClean(self.b.sync())
+        self.assertEqual(path.read_bytes(), crlf, "the local preset is back after the retry")
 
     def test_first_sync_joins_the_remote_history(self):
         self.a.save("filament", "Same", nozzle_temperature=["200"])

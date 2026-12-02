@@ -78,7 +78,7 @@ The plugin reads no environment variables and passes git no environment of its o
 | `status --porcelain -z --untracked-files=all`, `add -A --pathspec-from-file=- --pathspec-file-nul`, `commit -q -F -` | local commits. The plugin picks the preset paths from `status` and stages only those, by name on stdin |
 | `rev-parse -q --verify HEAD` | is there history yet |
 | `fetch -q origin`, `for-each-ref ... refs/ogs/remote` | pull |
-| `merge-tree --write-tree ...`, `merge ... -X ours refs/ogs/remote`, `cat-file --batch` | merge and keep both versions |
+| `merge-tree --write-tree ...`, `merge ... -X ours refs/ogs/remote`, `cat-file --batch [--filters]`, `cat-file --batch-check` | merge and keep both versions |
 | `update-index -z --index-info` | a merge conflict on a file that is not a preset: put the repo's version in git without writing the folder |
 | `push -q origin` | push, never forced |
 | `credential approve` | save the token to the credential store |

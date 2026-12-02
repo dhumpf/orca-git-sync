@@ -67,6 +67,9 @@ GIT_ARGS = {
     "merge": ["merge", "-q", "--no-edit", "--allow-unrelated-histories", "-X", "ours", TRACK_REF],
     "index": ["update-index", "-z", "--index-info"],
     "cat": ["cat-file", "--batch"],
+    "oids": ["cat-file", "--batch-check"],
+    # Reads "<oid> <path>" and prints the bytes git writes there. Its size header is the unconverted one.
+    "cat_worktree": ["cat-file", "--batch", "--filters"],
     "push": ["push", "-q", "origin"],
     "credential": ["credential", "approve"],
 }
@@ -523,6 +526,20 @@ class Syncer:
                 pos = nl + 1 + size + 1
         return result
 
+    def written(self, paths):
+        """{path: bytes git writes for its index entry, line end conversion included}."""
+        paths = [p for p in paths if "\n" not in p]
+        if not paths:
+            return {}
+        heads = self.run("oids", stdin="".join(f":{p}\n" for p in paths).encode()).stdout.splitlines()
+        result = {}
+        for path, head in zip(paths, heads, strict=False):
+            oid, _, kind = head.decode().partition(" ")
+            if kind.startswith("blob "):
+                out = self.run("cat_worktree", stdin=f"{oid} {path}\n".encode()).stdout
+                result[path] = out[out.index(b"\n") + 1 : -1]
+        return result
+
     def head_tree(self):
         out = self.run("cat", stdin=b"HEAD^{tree}\n").stdout
         return out.split(b" ")[0].decode()
@@ -629,12 +646,22 @@ class Syncer:
         remote = self.blobs([f"{TRACK_REF}:{p}" for p in local])
         both = {p: remote[f"{TRACK_REF}:{p}"] for p in local if f"{TRACK_REF}:{p}" in remote}
         # The copy is on disk before the original goes, so a crash at any step loses nothing.
-        resolved = []
+        resolved, aside = [], []
         for p, theirs in sorted(both.items()):
+            src = self.work_tree / p
             if not same_text(local[p], theirs):
                 resolved.append((p, self.write_copy(p, local[p])))
-            (self.work_tree / p).unlink()
+                src.unlink()
+            elif local[p] != theirs:
+                # Same text, other line ends: put_back restores it if the merge never lands.
+                os.replace(src, src.with_name(src.name + ASIDE))
+                aside.append(src.with_name(src.name + ASIDE))
+            else:
+                src.unlink()
         changed, _ = self.merge_remote()
+        for f in aside:
+            if f.exists():
+                f.unlink()
         return [p for p in changed if not same_text(local.get(p), both.get(p, b""))], resolved
 
     def finish_merge(self, found, resume):
@@ -651,17 +678,14 @@ class Syncer:
         if found:
             fresh = {e[3:] for e in self.status() if e[0] in "?A"} if resume else set()
             names = [oid for stages in presets.values() for _mode, oid in stages.values()]
-            data = self.blobs(sorted(set(names) | ({f":{p}" for p in presets} if resume else set())))
+            data = self.blobs(sorted(names))
+            written = self.written(sorted(presets)) if resume else {}
             for path, stages in sorted(presets.items()):
                 ours, theirs = (data.get(stages.get(n, (None, None))[1]) for n in (2, 3))
                 target = self.work_tree / path
                 disk = target.read_bytes() if target.is_file() and not target.is_symlink() else None
                 # A file saved while the merge was open differs from all the merge left behind.
-                edited = (
-                    resume
-                    and disk is not None
-                    and not any(same_text(disk, x) for x in (data.get(f":{path}"), ours, theirs))
-                )
+                edited = resume and disk is not None and disk not in (written.get(path), ours, theirs)
                 keep = disk if edited else (ours if ours is not None else theirs)
                 if not edited and keep is not None:
                     self.write(path, keep)
