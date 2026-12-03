@@ -222,6 +222,44 @@ class MergeTest(unittest.TestCase):
         self.assertClean(self.a.sync())
         self.assertEqual((self.a.read("filament", "PETG")["a"], self.a.read("filament", "PETG")["z"]), ("1", "9"))
 
+    def test_resume_survives_git_failing_to_read_back_a_preset(self):
+        fill = {f"k{i}": str(i) for i in range(8)}
+        self.local_commit({"filament/PETG.json": preset("filament", "PETG", a="0", **fill, z="0")})
+        push_files(self.tmp.name, self.remote, {"filament/PETG.json": preset("filament", "PETG", a="0", **fill, z="0")})
+        raw_git(self.a, "fetch", "-q", str(self.remote), "+refs/heads/main:refs/ogs/remote")
+        raw_git(self.a, "merge", "-q", "refs/ogs/remote")
+        self.local_commit(
+            {"filament/PLA.info": "local ids\n", "filament/PETG.json": preset("filament", "PETG", a="1", **fill, z="0")}
+        )
+        push_files(
+            self.tmp.name,
+            self.remote,
+            {"filament/PETG.json": preset("filament", "PETG", a="2", **fill, z="9")},
+            delete=["filament/PLA.info"],
+        )
+        s = self.a.syncer
+        s.ensure_repo()
+        s.fetch()
+        s.run("merge", check=False)
+        self.assertTrue((s.git_dir / "MERGE_HEAD").exists())
+        target = self.a.presets / "filament" / "PETG.json"
+        merged = target.read_bytes()
+        # Orca saves the merged settings on purpose, with the other line ends than git wrote.
+        lf = merged.replace(b"\r\n", b"\n")
+        target.write_bytes(lf.replace(b"\n", b"\r\n") if merged == lf else lf)
+        real = s.run
+
+        def broken(name, *a, **kw):
+            if name == "cat_worktree":
+                import orca_git_sync as ogs
+
+                raise ogs.GitError("filter failed")
+            return real(name, *a, **kw)
+
+        s.run = broken
+        self.assertClean(self.a.sync())
+        self.assertEqual((self.a.read("filament", "PETG")["a"], self.a.read("filament", "PETG")["z"]), ("1", "9"))
+
     def test_resume_after_a_crash_before_the_write_keeps_your_version(self):
         fill = {f"k{i}": str(i) for i in range(8)}
         self.local_commit({"filament/PETG.json": preset("filament", "PETG", a="0", **fill, z="0")})

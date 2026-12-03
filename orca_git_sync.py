@@ -76,6 +76,8 @@ GIT_ARGS = {
 
 # Commit messages stay well under the 16 KB stdin cap of run().
 MSG_BYTES = 12288
+# Total time a resume spends reading back what git wrote.
+WRITTEN_SECONDS = 30
 LINE_BYTES = 1024
 
 # Redirects are not followed, so a token never goes to a host the user did not set.
@@ -541,12 +543,18 @@ class Syncer:
         heads = []
         for chunk in chunked(f":{p}" for p in paths):
             heads += self.run("oids", stdin=("\n".join(chunk) + "\n").encode()).stdout.splitlines()
-        result = {}
+        result, deadline = {}, time.monotonic() + WRITTEN_SECONDS
         for path, head in zip(paths, heads, strict=False):
             oid, _, kind = head.decode().partition(" ")
-            if kind.startswith("blob "):
-                out = self.run("cat_worktree", stdin=f"{oid} {path}\n".encode()).stdout
-                result[path] = out[out.index(b"\n") + 1 : -1]
+            if not kind.startswith("blob ") or time.monotonic() > deadline:
+                continue
+            # A path git cannot read back counts as edited, so the file on disk stays.
+            try:
+                proc = self.run("cat_worktree", stdin=f"{oid} {path}\n".encode(), check=False)
+            except (GitError, subprocess.TimeoutExpired):
+                continue
+            if proc.returncode == 0 and b"\n" in proc.stdout:
+                result[path] = proc.stdout[proc.stdout.index(b"\n") + 1 : -1]
         return result
 
     def head_tree(self):
@@ -570,6 +578,9 @@ class Syncer:
                     src = Path(root) / name[: -len(ASIDE)]
                     if not os.path.lexists(src):
                         os.rename(Path(root) / name, src)
+                    elif src.is_file() and same_text((Path(root) / name).read_bytes(), src.read_bytes()):
+                        # Git put the same text back, so the copy could only undo a later delete.
+                        (Path(root) / name).unlink()
 
     def write(self, rel, data):
         target = self.work_tree / rel
@@ -688,11 +699,16 @@ class Syncer:
             fresh = {e[3:] for e in self.status() if e[0] in "?A"} if resume else set()
             names = [oid for stages in presets.values() for _mode, oid in stages.values()]
             data = self.blobs(sorted(names))
-            written = self.written(sorted(presets)) if resume else {}
-            for path, stages in sorted(presets.items()):
-                ours, theirs = (data.get(stages.get(n, (None, None))[1]) for n in (2, 3))
+            sides, disks = {}, {}
+            for path, stages in presets.items():
+                sides[path] = tuple(data.get(stages.get(n, (None, None))[1]) for n in (2, 3))
                 target = self.work_tree / path
-                disk = target.read_bytes() if target.is_file() and not target.is_symlink() else None
+                disks[path] = target.read_bytes() if target.is_file() and not target.is_symlink() else None
+            # Git's own bytes matter only for a file that matches neither side.
+            unsure = sorted(p for p, d in disks.items() if d is not None and d not in sides[p])
+            written = self.written(unsure) if resume else {}
+            for path in sorted(presets):
+                (ours, theirs), disk = sides[path], disks[path]
                 # A file saved while the merge was open differs from all the merge left behind.
                 edited = resume and disk is not None and disk not in (written.get(path), ours, theirs)
                 keep = disk if edited else (ours if ours is not None else theirs)

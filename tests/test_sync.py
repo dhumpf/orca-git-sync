@@ -247,6 +247,25 @@ class SyncTest(unittest.TestCase):
         self.assertClean(self.b.sync())
         self.assertEqual(path.read_bytes(), crlf, "the local preset is back after the retry")
 
+    def test_a_stale_line_end_backup_does_not_undo_a_delete(self):
+        self.a.save("filament", "Same", nozzle_temperature=["200"])
+        self.assertClean(self.a.sync())
+        path = self.b.presets / "filament" / "Same.json"
+        path.write_bytes(preset("filament", "Same", nozzle_temperature=["200"]).replace("\n", "\r\n").encode())
+        real = self.b.syncer.merge_remote
+
+        def crash_after_checkout(*a, **kw):
+            real(*a, **kw)
+            raise self.ogs_error("stopped before cleanup")
+
+        self.b.syncer.merge_remote = crash_after_checkout
+        self.assertNotEqual(self.b.sync().error, "")
+        self.b.syncer.merge_remote = real
+        self.assertClean(self.b.sync())
+        path.unlink()
+        self.assertClean(self.b.sync())
+        self.assertFalse(path.exists(), "a deleted preset stays deleted")
+
     def test_written_reads_more_paths_than_one_stdin_holds(self):
         names = [f"{i:03d} " + "x" * 90 for i in range(200)]
         for n in names:
