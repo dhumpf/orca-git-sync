@@ -33,6 +33,12 @@ class SyncTest(unittest.TestCase):
 
         return orca_git_sync.GitError(text)
 
+    def lf_preset(self, mac, name):
+        """LF bytes on every OS, so a CRLF copy on the other Mac differs from the repo."""
+        (mac.presets / "filament" / f"{name}.json").write_bytes(
+            preset("filament", name, nozzle_temperature=["200"]).encode()
+        )
+
     def assertClean(self, result):
         self.assertEqual(result.error, "", result.error)
 
@@ -221,7 +227,7 @@ class SyncTest(unittest.TestCase):
         self.assertIn('"230"', (self.b.presets / r.conflicts[0][1]).read_text())
 
     def test_first_sync_reads_crlf_as_the_same_preset(self):
-        self.a.save("filament", "Same", nozzle_temperature=["200"])
+        self.lf_preset(self.a, "Same")
         self.assertClean(self.a.sync())
         crlf = preset("filament", "Same", nozzle_temperature=["200"]).replace("\n", "\r\n")
         (self.b.presets / "filament" / "Same.json").write_bytes(crlf.encode())
@@ -230,7 +236,7 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(r.conflicts, [])
 
     def test_crlf_preset_survives_a_first_sync_that_stops(self):
-        self.a.save("filament", "Same", nozzle_temperature=["200"])
+        self.lf_preset(self.a, "Same")
         self.assertClean(self.a.sync())
         crlf = preset("filament", "Same", nozzle_temperature=["200"]).replace("\n", "\r\n").encode()
         path = self.b.presets / "filament" / "Same.json"
@@ -248,7 +254,7 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(path.read_bytes(), crlf, "the local preset is back after the retry")
 
     def test_a_stale_line_end_backup_does_not_undo_a_delete(self):
-        self.a.save("filament", "Same", nozzle_temperature=["200"])
+        self.lf_preset(self.a, "Same")
         self.assertClean(self.a.sync())
         path = self.b.presets / "filament" / "Same.json"
         path.write_bytes(preset("filament", "Same", nozzle_temperature=["200"]).replace("\n", "\r\n").encode())
@@ -265,6 +271,25 @@ class SyncTest(unittest.TestCase):
         path.unlink()
         self.assertClean(self.b.sync())
         self.assertFalse(path.exists(), "a deleted preset stays deleted")
+
+    def test_a_backup_left_after_the_first_checkout_does_not_undo_a_delete(self):
+        self.lf_preset(self.a, "Same")
+        self.assertClean(self.a.sync())
+        path = self.b.presets / "filament" / "Same.json"
+        path.write_bytes(preset("filament", "Same", nozzle_temperature=["200"]).replace("\n", "\r\n").encode())
+        real = self.b.syncer.merge_remote
+
+        def crash_after_checkout(*a, **kw):
+            real(*a, **kw)
+            raise self.ogs_error("stopped before cleanup")
+
+        self.b.syncer.merge_remote = crash_after_checkout
+        self.assertNotEqual(self.b.sync().error, "")
+        self.b.syncer.merge_remote = real
+        path.unlink()
+        self.assertClean(self.b.sync())
+        self.assertFalse(path.exists(), "a deleted preset stays deleted")
+        self.assertNotIn("filament/Same.json", remote_files(self.remote))
 
     def test_written_reads_more_paths_than_one_stdin_holds(self):
         names = [f"{i:03d} " + "x" * 90 for i in range(200)]
@@ -301,7 +326,7 @@ class SyncTest(unittest.TestCase):
             self.assertLessEqual(timeout, ogs.WRITTEN_SECONDS)
 
     def test_first_sync_keeps_a_file_already_at_the_backup_path(self):
-        self.a.save("filament", "Same", nozzle_temperature=["200"])
+        self.lf_preset(self.a, "Same")
         self.assertClean(self.a.sync())
         crlf = preset("filament", "Same", nozzle_temperature=["200"]).replace("\n", "\r\n").encode()
         (self.b.presets / "filament" / "Same.json").write_bytes(crlf)

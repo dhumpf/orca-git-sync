@@ -588,15 +588,27 @@ class Syncer:
 
     def put_back(self):
         """Every set-aside file goes back where it was, unless something is there now."""
+        deleted = None
         for root, _dirs, files in os.walk(self.work_tree):
             for name in files:
                 if name.endswith(ASIDE):
                     src = Path(root) / name[: -len(ASIDE)]
+                    rel = src.relative_to(self.work_tree).as_posix()
+                    if not os.path.lexists(src) and is_preset(rel):
+                        deleted = self.deleted_since_checkout() if deleted is None else deleted
+                        if rel in deleted:
+                            # The first checkout finished and the preset was deleted since.
+                            (Path(root) / name).unlink()
+                            continue
                     if not os.path.lexists(src):
                         os.rename(Path(root) / name, src)
-                    elif is_preset(src.relative_to(self.work_tree).as_posix()) and self.same_aside(src):
+                    elif is_preset(rel) and self.same_aside(src):
                         # Git put the same text back, so the copy could only undo a later delete.
                         (Path(root) / name).unlink()
+
+    def deleted_since_checkout(self):
+        """Tracked presets gone from disk. Empty before the first checkout sets HEAD."""
+        return {e[3:] for e in self.status() if e[:2] == " D"} if self.has_head() else set()
 
     @staticmethod
     def same_aside(src):
