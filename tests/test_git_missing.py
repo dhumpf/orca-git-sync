@@ -2,6 +2,7 @@
 
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -39,6 +40,7 @@ class GitMissingTest(unittest.TestCase):
         self.assertNotIn("Errno", r.summary())
         self.assertTrue(r.summary().startswith("Git Sync failed: git was not found."))
 
+    @unittest.skipIf(sys.platform == "win32", "fake git is a sh script")
     def test_macos_stub_without_command_line_tools(self):
         git = self.fake_git(
             "echo 'xcrun: error: invalid active developer path (/Library/Developer/CommandLineTools)' >&2\nexit 1\n"
@@ -69,6 +71,7 @@ class GitMissingTest(unittest.TestCase):
         self.assertNotEqual(r.error, self.ogs.GIT_MISSING)
         self.assertIn("directory name is invalid", r.error)
 
+    @unittest.skipIf(sys.platform == "win32", "fake git is a sh script")
     def test_other_git_errors_keep_their_text(self):
         git = self.fake_git("echo 'fatal: something else' >&2\nexit 128\n")
         r = self.syncer(git).sync()

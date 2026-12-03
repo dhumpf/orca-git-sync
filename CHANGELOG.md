@@ -2,6 +2,18 @@
 
 The section for a version becomes its GitHub release notes and, as plain sentences, its Orca Cloud changelog. Keep each paragraph on one line and write each table cell as a sentence.
 
+## 0.4.3
+
+Git Sync now runs its full test suite on Windows on every change, and that found three Windows bugs. macOS and Linux were not affected.
+
+| | |
+|---|---|
+| Large syncs | a sync that hands git more than about 4 KB of input, such as a commit with many changed presets, no longer hangs on Windows. Git now reads its input while the plugin writes it |
+| Line endings | a preset saved with Windows line endings now counts as the same as the repo's copy. Before, the first sync made a needless `(git conflict ...)` copy, and a sync resumed after a crash during a merge could keep git's merged file instead of yours |
+| Conflict copies | the `(git conflict ...)` copy path uses / on Windows too, so the plugin finds it again on the next sync |
+| Interrupted syncs | a sync that stops partway, for example when Orca closes, picks up on the next sync. A preset you saved in between stays, a preset you deleted after the first sync stays deleted, and a preset backup the plugin did not make is left alone |
+| Tested | every change now runs the tests on Windows, plus the config page in Microsoft Edge in Orca's sandbox |
+
 ## 0.4.2
 
 The Save button in the plugin config works on Windows, and a new install no longer overrides the repo on its first sync. Orca shows the config page in a sandbox without form permission, and WebView2 on Windows then drops a form submit before the page sees it, so Save did nothing there. macOS and Linux were not affected.

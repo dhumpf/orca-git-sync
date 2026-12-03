@@ -24,3 +24,24 @@ jobs:
         with:
           python-version: "3.12"
       - run: make ci
+
+  # Windows has no make here, so unittest runs directly. ORCA_BROWSER=msedge drives the
+  # installed Edge, the engine behind WebView2 in Orca's config page.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      ORCA_BROWSER: msedge
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install playwright==1.65.3
+      # A hang dumps every thread's stack and exits, instead of running until the job limit.
+      - run: python -c "import faulthandler, unittest; faulthandler.dump_traceback_later(600, exit=True); unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests', '-v'])"

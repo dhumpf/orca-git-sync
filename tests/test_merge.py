@@ -1,5 +1,6 @@
 """Merges with files outside the preset dirs, open merges and message size."""
 
+import os
 import subprocess
 import unittest
 
@@ -194,6 +195,113 @@ class MergeTest(unittest.TestCase):
         self.assertIn('"245"', remote_file(self.remote, copy))
         self.assertSettled()
 
+    def test_resume_keeps_a_save_of_the_merge_result_in_other_line_ends(self):
+        fill = {f"k{i}": str(i) for i in range(8)}
+        self.local_commit({"filament/PETG.json": preset("filament", "PETG", a="0", **fill, z="0")})
+        push_files(self.tmp.name, self.remote, {"filament/PETG.json": preset("filament", "PETG", a="0", **fill, z="0")})
+        raw_git(self.a, "fetch", "-q", str(self.remote), "+refs/heads/main:refs/ogs/remote")
+        raw_git(self.a, "merge", "-q", "refs/ogs/remote")
+        self.local_commit(
+            {"filament/PLA.info": "local ids\n", "filament/PETG.json": preset("filament", "PETG", a="1", **fill, z="0")}
+        )
+        push_files(
+            self.tmp.name,
+            self.remote,
+            {"filament/PETG.json": preset("filament", "PETG", a="2", **fill, z="9")},
+            delete=["filament/PLA.info"],
+        )
+        s = self.a.syncer
+        s.ensure_repo()
+        s.fetch()
+        s.run("merge", check=False)
+        self.assertTrue((s.git_dir / "MERGE_HEAD").exists())
+        target = self.a.presets / "filament" / "PETG.json"
+        merged = target.read_bytes()
+        # Orca saves the merged settings on purpose, with the other line ends than git wrote.
+        lf = merged.replace(b"\r\n", b"\n")
+        target.write_bytes(lf.replace(b"\n", b"\r\n") if merged == lf else lf)
+        self.assertClean(self.a.sync())
+        self.assertEqual((self.a.read("filament", "PETG")["a"], self.a.read("filament", "PETG")["z"]), ("1", "9"))
+
+    def test_resume_survives_git_failing_to_read_back_a_preset(self):
+        fill = {f"k{i}": str(i) for i in range(8)}
+        self.local_commit({"filament/PETG.json": preset("filament", "PETG", a="0", **fill, z="0")})
+        push_files(self.tmp.name, self.remote, {"filament/PETG.json": preset("filament", "PETG", a="0", **fill, z="0")})
+        raw_git(self.a, "fetch", "-q", str(self.remote), "+refs/heads/main:refs/ogs/remote")
+        raw_git(self.a, "merge", "-q", "refs/ogs/remote")
+        self.local_commit(
+            {"filament/PLA.info": "local ids\n", "filament/PETG.json": preset("filament", "PETG", a="1", **fill, z="0")}
+        )
+        push_files(
+            self.tmp.name,
+            self.remote,
+            {"filament/PETG.json": preset("filament", "PETG", a="2", **fill, z="9")},
+            delete=["filament/PLA.info"],
+        )
+        s = self.a.syncer
+        s.ensure_repo()
+        s.fetch()
+        s.run("merge", check=False)
+        self.assertTrue((s.git_dir / "MERGE_HEAD").exists())
+        target = self.a.presets / "filament" / "PETG.json"
+        merged = target.read_bytes()
+        # Orca saves the merged settings on purpose, with the other line ends than git wrote.
+        lf = merged.replace(b"\r\n", b"\n")
+        target.write_bytes(lf.replace(b"\n", b"\r\n") if merged == lf else lf)
+        real = s.run
+
+        def broken(name, *a, **kw):
+            if name == "cat_worktree":
+                import orca_git_sync as ogs
+
+                raise ogs.GitError("filter failed")
+            return real(name, *a, **kw)
+
+        s.run = broken
+        self.assertClean(self.a.sync())
+        self.assertEqual((self.a.read("filament", "PETG")["a"], self.a.read("filament", "PETG")["z"]), ("1", "9"))
+
+    def test_resume_keeps_a_preset_when_git_cannot_list_the_index(self):
+        self.open_merge()
+        self.a.save("filament", "PETG", nozzle_temperature=["250"])
+        s = self.a.syncer
+        real = s.run
+
+        def broken(name, *a, **kw):
+            if name == "oids":
+                import orca_git_sync as ogs
+
+                raise ogs.GitError("index lookup failed")
+            return real(name, *a, **kw)
+
+        s.run = broken
+        self.assertClean(self.a.sync())
+        self.assertEqual(self.a.read("filament", "PETG")["nozzle_temperature"], ["250"])
+
+    def test_resume_keeps_a_preset_saved_during_the_read_back(self):
+        self.open_merge()
+        s = self.a.syncer
+        real = s.written
+
+        def save_meanwhile(paths):
+            out = real(paths)
+            self.a.save("filament", "PETG", nozzle_temperature=["250"])
+            return out
+
+        s.written = save_meanwhile
+        r = self.a.sync()
+        self.assertClean(r)
+        self.assertEqual(self.a.read("filament", "PETG")["nozzle_temperature"], ["250"])
+        [(path, copy)] = r.conflicts
+        self.assertEqual(path, "filament/PETG.json")
+        self.assertIn('"245"', (self.a.presets / copy).read_text())
+
+    def test_a_backup_beside_an_existing_file_that_is_not_a_preset_stays(self):
+        aside = self.a.presets / "notes.txt.ogs-aside"
+        aside.write_text("base\n")
+        self.assertClean(self.a.sync())
+        self.assertEqual(aside.read_text(), "base\n")
+
     def test_resume_after_a_crash_before_the_write_keeps_your_version(self):
         fill = {f"k{i}": str(i) for i in range(8)}
         self.local_commit({"filament/PETG.json": preset("filament", "PETG", a="0", **fill, z="0")})
@@ -333,6 +441,52 @@ class MergeTest(unittest.TestCase):
         self.assertEqual(notes.read_text(), "base\n")
         self.assertEqual(info.read_text(), "base ids\n")
         self.assertEqual((self.a.presets / "filament" / "PLA.info.ogs-aside").read_text(), "older ids\n")
+
+
+class MergeAutocrlfTest(MergeTest):
+    """The merge tests again with Git for Windows' default line end conversion."""
+
+    AUTOCRLF = "true"
+
+    def setUp(self):
+        for key, value in (
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "core.autocrlf"),
+            ("GIT_CONFIG_VALUE_0", self.AUTOCRLF),
+        ):
+            self.addCleanup(self.restore_env, key, os.environ.get(key))
+            os.environ[key] = value
+        super().setUp()
+
+    @staticmethod
+    def restore_env(key, value):
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+    def test_resume_takes_the_repo_edit_of_a_local_delete_without_a_copy(self):
+        self.local_commit({"filament/PLA.info": "local ids\n"}, delete=["filament/PETG.json"])
+        push_files(
+            self.tmp.name,
+            self.remote,
+            {"filament/PETG.json": preset("filament", "PETG", nozzle_temperature=["245"])},
+            delete=["filament/PLA.info"],
+        )
+        s = self.a.syncer
+        s.ensure_repo()
+        s.fetch()
+        s.run("merge", check=False)
+        self.assertTrue((s.git_dir / "MERGE_HEAD").exists())
+        self.assertClean(self.a.sync())
+        self.assertEqual(self.a.read("filament", "PETG")["nozzle_temperature"], ["245"])
+        self.assertEqual([f for f in self.a.files("filament") if "git conflict" in f], [])
+
+
+class MergeNoAutocrlfTest(MergeAutocrlfTest):
+    """And with conversion off, which a Windows runner does not set on its own."""
+
+    AUTOCRLF = "false"
 
 
 class MessageTest(unittest.TestCase):

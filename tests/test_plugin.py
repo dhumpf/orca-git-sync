@@ -159,6 +159,7 @@ class PluginTest(unittest.TestCase):
         cap.on_message({"command": "sync"})
         self.assertTrue(self.wait_for(lambda: "pushed" in str(window.posts[-1])))
 
+    @unittest.skipIf(sys.platform == "win32", "fake git is a sh script")
     def test_token_goes_to_credential_helper_only(self):
         fake_git = Path(self.tmp.name) / "fake-git"
         record = Path(self.tmp.name) / "credential-stdin"
@@ -281,6 +282,8 @@ AUDIT_CHILD = textwrap.dedent(
 )
 
 
+# Unverified: whether Orca's hook on Windows sees Popen argv as a list or a command string.
+@unittest.skipIf(sys.platform == "win32", "Popen audit args are a command string on Windows")
 class AuditContractTest(unittest.TestCase):
     """Every git call must match a declared process grant verbatim, like the host hook does."""
 
