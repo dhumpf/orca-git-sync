@@ -1,14 +1,17 @@
 """Windows and portable installs: the config UI, the data dir and the denied path rule."""
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import threading
 import unittest
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from unittest import mock
 
 import fake_orca
-from helpers import tmpdir
+from helpers import isolate_home, tmpdir
 from test_plugin import load_plugin
 
 
@@ -187,6 +190,39 @@ class Settings(unittest.TestCase):
                 self.assertEqual(cap.settings(), ogs.DEFAULT_CONFIG, repr(empty))
             cap.config = json.dumps({"repo_url": "https://x/y.git"})
             self.assertEqual(cap.settings()["repo_url"], "https://x/y.git")
+
+
+class SmallPipe(unittest.TestCase):
+    # A Windows pipe holds about 4 KB, so stdin written before git starts blocks forever.
+    def test_stdin_is_written_while_git_runs(self):
+        with tmpdir() as tmp:
+            isolate_home(tmp)
+            fake_orca.install(tmp)
+            import orca_git_sync as ogs
+
+            tree = Path(tmp) / "tree"
+            tree.mkdir()
+            (Path(tmp) / "git").mkdir()
+            s = ogs.Syncer(tree, Path(tmp) / "git", {"repo_url": "https://x.example/a.git"}, git="git")
+            started, early = threading.Event(), []
+            real_run, real_write = subprocess.run, os.write
+
+            def run(*a, **kw):
+                started.set()
+                return real_run(*a, **kw)
+
+            def write(fd, data):
+                if not started.wait(5):
+                    early.append(len(data))
+                    raise BlockingIOError("pipe full")
+                return real_write(fd, data)
+
+            with mock.patch.object(ogs.subprocess, "run", run), mock.patch.object(ogs.os, "write", write):
+                try:
+                    s.run("init", stdin=b"x" * 8192)
+                except BlockingIOError:
+                    pass
+            self.assertEqual(early, [], "stdin was written before git started")
 
 
 if __name__ == "__main__":

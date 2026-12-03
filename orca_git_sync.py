@@ -5,7 +5,7 @@
 # name = "Git Sync"
 # description = "Sync user presets (printer, filament, process) through a git repo."
 # author = "Daniel Humpf"
-# version = "0.4.2"
+# version = "0.4.3"
 # ///
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Sync OrcaSlicer user presets through git. Pull on start, commit and push on save.
@@ -22,11 +22,11 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import orca
 
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 PRESET_DIRS = ("filament", "process", "machine")
 TRACK_REF = "refs/ogs/remote"
 GIT_TIMEOUT = 60
@@ -50,6 +50,7 @@ EXCLUDE = (
 SPARSE = "".join(f"/{d}/*.json\n!/{d}/*/\n" for d in PRESET_DIRS)
 # Suffix for an edited leftover file moved out of git's way during a merge.
 ASIDE = ".ogs-aside"
+OWNED_ASIDES = "ogs-asides.json"
 
 # Fixed argv per call, so the host grants each one once. URL, branch and
 # identity live in the clone's config.worktree, text goes on stdin.
@@ -67,12 +68,17 @@ GIT_ARGS = {
     "merge": ["merge", "-q", "--no-edit", "--allow-unrelated-histories", "-X", "ours", TRACK_REF],
     "index": ["update-index", "-z", "--index-info"],
     "cat": ["cat-file", "--batch"],
+    "oids": ["cat-file", "--batch-check"],
+    # Reads "<oid> <path>" and prints the bytes git writes there. Its size header is the unconverted one.
+    "cat_worktree": ["cat-file", "--batch", "--filters"],
     "push": ["push", "-q", "origin"],
     "credential": ["credential", "approve"],
 }
 
 # Commit messages stay well under the 16 KB stdin cap of run().
 MSG_BYTES = 12288
+# Total time a resume spends reading back what git wrote.
+WRITTEN_SECONDS = 30
 LINE_BYTES = 1024
 
 # Redirects are not followed, so a token never goes to a host the user did not set.
@@ -146,6 +152,44 @@ def is_preset(path):
 def clip(text, limit):
     """At most `limit` UTF-8 bytes, cut on a character boundary."""
     return text.encode()[:limit].decode(errors="ignore")
+
+
+def same_text(a, b):
+    """Equal bytes, or equal once CRLF line ends read as LF. Orca and git on Windows may write CRLF."""
+    if a is None or b is None:
+        return a == b
+    return a == b or a.replace(b"\r\n", b"\n") == b.replace(b"\r\n", b"\n")
+
+
+def same_any(data, *others):
+    """True when data has the text of any other that is not None."""
+    return data is not None and any(o is not None and same_text(data, o) for o in others)
+
+
+def chunked(lines, limit=16384):
+    """Lists of lines whose newline-joined bytes stay within limit, the stdin cap of run()."""
+    chunk, size = [], 0
+    for line in lines:
+        n = len(line.encode()) + 1
+        if chunk and size + n > limit:
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(line)
+        size += n
+    if chunk:
+        yield chunk
+
+
+def feed_pipe(fd, data):
+    """Write data to a pipe and close it. A reader that went away ends the write."""
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def commit_message(title, lines):
@@ -349,7 +393,7 @@ class Syncer:
             self.run("init")
         self.write_config()
 
-    def run(self, name, stdin=None, check=True):
+    def run(self, name, stdin=None, check=True, timeout=GIT_TIMEOUT):
         # The host denies open() on a bare fd, which subprocess pipes use. Output goes to
         # files in plugin storage, stdin through a raw pipe so a token never hits disk.
         argv = git_argv(self.git, name)
@@ -361,10 +405,10 @@ class Syncer:
             io_dir.mkdir(parents=True, exist_ok=True)
             out_path, err_path = io_dir / "stdout", io_dir / "stderr"
             read_fd, write_fd = os.pipe()
+            # A Windows pipe holds about 4 KB, so a thread feeds stdin while git reads it.
+            feeder = threading.Thread(target=feed_pipe, args=(write_fd, data), daemon=True)
+            feeder.start()
             try:
-                os.write(write_fd, data)
-                os.close(write_fd)
-                write_fd = None
                 # A new session has no terminal, so git cannot stop on a password prompt.
                 cwd = str(self.git_dir if name == "init" else self.run_dir)
                 with open(out_path, "wb") as out, open(err_path, "wb") as err:
@@ -374,7 +418,7 @@ class Syncer:
                         stdout=out,
                         stderr=err,
                         cwd=cwd,
-                        timeout=GIT_TIMEOUT,
+                        timeout=timeout,
                         start_new_session=True,
                     ).returncode
             except FileNotFoundError as e:
@@ -383,9 +427,9 @@ class Syncer:
                     raise
                 raise GitError(GIT_MISSING) from None
             finally:
+                # Closing the read end ends a feeder that git left unread.
                 os.close(read_fd)
-                if write_fd is not None:
-                    os.close(write_fd)
+                feeder.join(5)
             proc = subprocess.CompletedProcess(argv, code, out_path.read_bytes(), err_path.read_bytes())
         if proc.returncode != 0 and XCRUN_MISSING in proc.stderr:
             raise GitError(GIT_MISSING)
@@ -481,15 +525,8 @@ class Syncer:
 
     def blobs(self, names):
         """{name: content} for object names cat-file finds. Missing ones are left out."""
-        names = [n for n in names if "\n" not in n]
-        result, chunks, size = {}, [[]], 0
-        for n in names:
-            if size + len(n.encode()) + 1 > 16384 and chunks[-1]:
-                chunks.append([])
-                size = 0
-            chunks[-1].append(n)
-            size += len(n.encode()) + 1
-        for chunk in filter(None, chunks):
+        result = {}
+        for chunk in chunked(n for n in names if "\n" not in n):
             out = self.run("cat", stdin=("\n".join(chunk) + "\n").encode()).stdout
             pos = 0
             for name in chunk:
@@ -503,6 +540,44 @@ class Syncer:
                 result[name] = out[nl + 1 : nl + 1 + size]
                 pos = nl + 1 + size + 1
         return result
+
+    def written(self, paths):
+        """{path: bytes git writes for its index entry, line end conversion included}."""
+        paths = [p for p in paths if "\n" not in p]
+        if not paths:
+            return {}
+        deadline = time.monotonic() + WRITTEN_SECONDS
+        # A path git cannot read back counts as edited, so the file on disk stays.
+        failed = (GitError, OSError, subprocess.SubprocessError)
+        heads = []
+        try:
+            for chunk in chunked(f":{p}" for p in paths):
+                proc = self.run("oids", stdin=("\n".join(chunk) + "\n").encode(), timeout=self.left(deadline))
+                heads += proc.stdout.splitlines()
+        except failed:
+            return {}
+        result = {}
+        for path, head in zip(paths, heads, strict=False):
+            oid, _, kind = head.decode().partition(" ")
+            if not kind.startswith("blob ") or self.left(deadline) <= 0:
+                continue
+            try:
+                proc = self.run(
+                    "cat_worktree", stdin=f"{oid} {path}\n".encode(), check=False, timeout=self.left(deadline)
+                )
+            except failed:
+                continue
+            if proc.returncode == 0 and b"\n" in proc.stdout:
+                result[path] = proc.stdout[proc.stdout.index(b"\n") + 1 : -1]
+        return result
+
+    @staticmethod
+    def left(deadline):
+        return max(0.0, min(GIT_TIMEOUT, deadline - time.monotonic()))
+
+    def on_disk(self, rel):
+        target = self.work_tree / rel
+        return target.read_bytes() if target.is_file() and not target.is_symlink() else None
 
     def head_tree(self):
         out = self.run("cat", stdin=b"HEAD^{tree}\n").stdout
@@ -518,13 +593,37 @@ class Syncer:
                     os.rename(src, dst)
 
     def put_back(self):
-        """Every set-aside file goes back where it was, unless something is there now."""
+        """Set-aside files go back where they were. A preset backup is touched only if Git Sync made it."""
+        owned, head = self.owned_asides(), None
         for root, _dirs, files in os.walk(self.work_tree):
             for name in files:
-                if name.endswith(ASIDE):
-                    src = Path(root) / name[: -len(ASIDE)]
-                    if not os.path.lexists(src):
-                        os.rename(Path(root) / name, src)
+                if not name.endswith(ASIDE):
+                    continue
+                aside = Path(root) / name
+                src = aside.with_name(name[: -len(ASIDE)])
+                rel = src.relative_to(self.work_tree).as_posix()
+                if is_preset(rel):
+                    if rel not in owned:
+                        continue
+                    head = self.has_head() if head is None else head
+                    if head:
+                        # The first checkout finished, so the backup could only undo a later delete.
+                        aside.unlink()
+                        continue
+                if not os.path.lexists(src):
+                    os.rename(aside, src)
+        if owned:
+            self.own_asides({p for p in owned if os.path.lexists(self.work_tree / (p + ASIDE))})
+
+    def owned_asides(self):
+        """Preset backups join_remote made, so put_back never acts on a file it did not create."""
+        try:
+            return set(json.loads((self.git_dir / OWNED_ASIDES).read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError):
+            return set()
+
+    def own_asides(self, paths):
+        self.replace_text(self.git_dir / OWNED_ASIDES, json.dumps(sorted(paths)))
 
     def write(self, rel, data):
         target = self.work_tree / rel
@@ -536,15 +635,19 @@ class Syncer:
     @staticmethod
     def has_copy(rel, fresh):
         """A copy of rel among the paths this merge added, not one an older merge committed."""
-        p = Path(rel)
+        p = PurePosixPath(rel)
         start, end = f"{p.stem} (git conflict ", f"){p.suffix}"
-        return any(Path(c).parent == p.parent and Path(c).name.startswith(start) and c.endswith(end) for c in fresh)
+        return any(
+            PurePosixPath(c).parent == p.parent and PurePosixPath(c).name.startswith(start) and c.endswith(end)
+            for c in fresh
+        )
 
     def write_copy(self, rel, data):
-        p = Path(rel)
+        # Repo paths use / on every OS, so the copy matches what git lists.
+        p = PurePosixPath(rel)
         stamp = datetime.datetime.now().strftime("%Y-%m-%d %H%M")
         new_rel = str(p.with_name(f"{p.stem} (git conflict {stamp}){p.suffix}"))
-        old, new = p.stem, Path(new_rel).stem
+        old, new = p.stem, PurePosixPath(new_rel).stem
         try:
             doc = json.loads(data)
             for key in ("name", "print_settings_id", "printer_settings_id"):
@@ -606,13 +709,32 @@ class Syncer:
         remote = self.blobs([f"{TRACK_REF}:{p}" for p in local])
         both = {p: remote[f"{TRACK_REF}:{p}"] for p in local if f"{TRACK_REF}:{p}" in remote}
         # The copy is on disk before the original goes, so a crash at any step loses nothing.
-        resolved = []
+        resolved, aside, owned = [], [], self.owned_asides()
         for p, theirs in sorted(both.items()):
-            if local[p] != theirs:
+            src = self.work_tree / p
+            dst = src.with_name(src.name + ASIDE)
+            if p in owned and os.path.lexists(dst) and same_text(local[p], theirs):
+                # A stopped first sync left our backup, it still holds the local bytes.
+                src.unlink()
+                aside.append(p)
+            elif not same_text(local[p], theirs) or (local[p] != theirs and os.path.lexists(dst)):
+                # A file already at the backup path is not ours, so a copy keeps the local bytes.
                 resolved.append((p, self.write_copy(p, local[p])))
-            (self.work_tree / p).unlink()
+                src.unlink()
+            elif local[p] != theirs:
+                # Same text, other line ends: put_back restores it if the merge never lands.
+                self.own_asides(self.owned_asides() | {p})
+                os.rename(src, dst)
+                aside.append(p)
+            else:
+                src.unlink()
         changed, _ = self.merge_remote()
-        return [p for p in changed if local.get(p) != both.get(p, b"")], resolved
+        for p in aside:
+            if (self.work_tree / (p + ASIDE)).exists():
+                (self.work_tree / (p + ASIDE)).unlink()
+        if aside:
+            self.own_asides(self.owned_asides() - set(aside))
+        return [p for p in changed if not same_text(local.get(p), both.get(p, b""))], resolved
 
     def finish_merge(self, found, resume):
         # Only regular preset files are written. Links, submodules and other paths go to take_remote.
@@ -628,18 +750,28 @@ class Syncer:
         if found:
             fresh = {e[3:] for e in self.status() if e[0] in "?A"} if resume else set()
             names = [oid for stages in presets.values() for _mode, oid in stages.values()]
-            data = self.blobs(sorted(set(names) | ({f":{p}" for p in presets} if resume else set())))
-            for path, stages in sorted(presets.items()):
-                ours, theirs = (data.get(stages.get(n, (None, None))[1]) for n in (2, 3))
-                target = self.work_tree / path
-                disk = target.read_bytes() if target.is_file() and not target.is_symlink() else None
-                # A file saved while the merge was open differs from all the merge left behind.
-                edited = resume and disk is not None and disk not in (data.get(f":{path}"), ours, theirs)
+            data = self.blobs(sorted(names))
+            sides, disks = {}, {}
+            for path, stages in presets.items():
+                sides[path] = tuple(data.get(stages.get(n, (None, None))[1]) for n in (2, 3))
+                disks[path] = self.on_disk(path)
+            # Git's own bytes matter only for a file that matches neither side.
+            unsure = sorted(p for p, d in disks.items() if d is not None and not same_any(d, *sides[p]))
+            written = self.written(unsure) if resume else {}
+            for path in sorted(presets):
+                (ours, theirs), disk = sides[path], disks[path]
+                # A file saved while the merge was open differs from all the merge left behind. Git's
+                # own bytes compare exactly, the sides by text since git may convert their line ends.
+                edited = resume and disk is not None and disk != written.get(path) and not same_any(disk, ours, theirs)
+                # A save since the read above is an edit too, so the merge does not write over it.
+                now = self.on_disk(path)
+                if now is not None and now != disk:
+                    disk, edited = now, True
                 keep = disk if edited else (ours if ours is not None else theirs)
                 if not edited and keep is not None:
                     self.write(path, keep)
                 if theirs is not None and (ours is not None or edited):
-                    if keep != theirs and not self.has_copy(path, fresh):
+                    if not same_any(keep, theirs) and not self.has_copy(path, fresh):
                         resolved.append((path, self.write_copy(path, theirs)))
                 else:
                     resolved.append((path, None))

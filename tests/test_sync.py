@@ -3,11 +3,17 @@
 import json
 import os
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
 import fake_orca
 from helpers import Mac, bare_repo, isolate_home, preset, push_files, remote_file, remote_files, remote_log, tmpdir
+
+
+def portable(names):
+    """Windows refuses : * ? " < > | in file names, so those names only run elsewhere."""
+    return [n for n in names if sys.platform != "win32" or not set(n) & set(':*?"<>|')]
 
 
 class SyncTest(unittest.TestCase):
@@ -21,6 +27,17 @@ class SyncTest(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def ogs_error(self, text):
+        import orca_git_sync
+
+        return orca_git_sync.GitError(text)
+
+    def lf_preset(self, mac, name):
+        """LF bytes on every OS, so a CRLF copy on the other Mac differs from the repo."""
+        (mac.presets / "filament" / f"{name}.json").write_bytes(
+            preset("filament", name, nozzle_temperature=["200"]).encode()
+        )
 
     def assertClean(self, result):
         self.assertEqual(result.error, "", result.error)
@@ -122,11 +139,11 @@ class SyncTest(unittest.TestCase):
         r = self.a.sync()
         self.assertClean(r)
         self.assertEqual(r.pulled, ["filament/PLA.json"])
-        on_disk = sorted(str(p.relative_to(self.a.presets)) for p in self.a.presets.rglob("*") if p.is_file())
+        on_disk = sorted(p.relative_to(self.a.presets).as_posix() for p in self.a.presets.rglob("*") if p.is_file())
         self.assertEqual(on_disk, ["filament/PLA.json"])
 
     def test_odd_preset_names_sync_and_delete(self):
-        names = ["-rf", "a b", "Ünïcode PLA", ":(glob)x", "[x]*?", "*"]
+        names = portable(["-rf", "a b", "Ünïcode PLA", ":(glob)x", "[x]*?", "*"])
         for n in names:
             self.a.save("filament", n, nozzle_temperature=["200"])
         nested = self.a.presets / "filament" / "sub" / "deep.json"
@@ -134,12 +151,14 @@ class SyncTest(unittest.TestCase):
         nested.write_text("{}")
         self.assertClean(self.a.sync())
         self.assertEqual(sorted(remote_files(self.remote)), sorted(f"filament/{n}.json" for n in names))
-        for n in ("-rf", "*"):
+        gone = [n for n in names if n in ("-rf", "*")]
+        kept = [n for n in names if n not in gone]
+        for n in gone:
             (self.a.presets / "filament" / f"{n}.json").unlink()
         self.assertClean(self.a.sync())
-        self.assertEqual(sorted(remote_files(self.remote)), sorted(f"filament/{n}.json" for n in names[1:5]))
+        self.assertEqual(sorted(remote_files(self.remote)), sorted(f"filament/{n}.json" for n in kept))
         self.assertClean(self.b.sync())
-        self.assertEqual(self.b.files("filament"), sorted(f"{n}.json" for n in names[1:5]))
+        self.assertEqual(self.b.files("filament"), sorted(f"{n}.json" for n in kept))
 
     def test_many_presets_in_one_sync(self):
         for i in range(300):
@@ -206,6 +225,142 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(len(self.b.files("filament")), 2)
         self.assertEqual(self.b.read("filament", "TPU")["nozzle_temperature"], ["220"])
         self.assertIn('"230"', (self.b.presets / r.conflicts[0][1]).read_text())
+
+    def test_first_sync_reads_crlf_as_the_same_preset(self):
+        self.lf_preset(self.a, "Same")
+        self.assertClean(self.a.sync())
+        crlf = preset("filament", "Same", nozzle_temperature=["200"]).replace("\n", "\r\n")
+        (self.b.presets / "filament" / "Same.json").write_bytes(crlf.encode())
+        r = self.b.sync()
+        self.assertClean(r)
+        self.assertEqual(r.conflicts, [])
+
+    def test_crlf_preset_survives_a_first_sync_that_stops(self):
+        self.lf_preset(self.a, "Same")
+        self.assertClean(self.a.sync())
+        crlf = preset("filament", "Same", nozzle_temperature=["200"]).replace("\n", "\r\n").encode()
+        path = self.b.presets / "filament" / "Same.json"
+        path.write_bytes(crlf)
+        real = self.b.syncer.merge_remote
+
+        def crash(*a, **kw):
+            raise self.ogs_error("merge stopped")
+
+        self.b.syncer.merge_remote = crash
+        self.assertNotEqual(self.b.sync().error, "")
+        self.b.syncer.merge_remote = real
+        push_files(self.tmp.name, self.remote, {}, delete=["filament/Same.json"])
+        self.assertClean(self.b.sync())
+        self.assertEqual(path.read_bytes(), crlf, "the local preset is back after the retry")
+
+    def test_a_first_sync_stopped_mid_checkout_makes_no_copy_on_retry(self):
+        self.lf_preset(self.a, "Same")
+        self.assertClean(self.a.sync())
+        text = preset("filament", "Same", nozzle_temperature=["200"])
+        path = self.b.presets / "filament" / "Same.json"
+        path.write_bytes(text.replace("\n", "\r\n").encode())
+
+        def stop_mid_checkout(*a, **kw):
+            path.write_bytes(text.replace("\n", "\r\n").encode())
+            raise self.ogs_error("stopped during checkout")
+
+        real = self.b.syncer.merge_remote
+        self.b.syncer.merge_remote = stop_mid_checkout
+        self.assertNotEqual(self.b.sync().error, "")
+        self.b.syncer.merge_remote = real
+        r = self.b.sync()
+        self.assertClean(r)
+        self.assertEqual(r.conflicts, [])
+        self.assertEqual(self.b.files("filament"), ["Same.json"])
+
+    def test_a_stale_line_end_backup_does_not_undo_a_delete(self):
+        self.lf_preset(self.a, "Same")
+        self.assertClean(self.a.sync())
+        path = self.b.presets / "filament" / "Same.json"
+        path.write_bytes(preset("filament", "Same", nozzle_temperature=["200"]).replace("\n", "\r\n").encode())
+        real = self.b.syncer.merge_remote
+
+        def crash_after_checkout(*a, **kw):
+            real(*a, **kw)
+            raise self.ogs_error("stopped before cleanup")
+
+        self.b.syncer.merge_remote = crash_after_checkout
+        self.assertNotEqual(self.b.sync().error, "")
+        self.b.syncer.merge_remote = real
+        self.assertClean(self.b.sync())
+        path.unlink()
+        self.assertClean(self.b.sync())
+        self.assertFalse(path.exists(), "a deleted preset stays deleted")
+
+    def test_a_backup_left_after_the_first_checkout_does_not_undo_a_delete(self):
+        self.lf_preset(self.a, "Same")
+        self.assertClean(self.a.sync())
+        path = self.b.presets / "filament" / "Same.json"
+        path.write_bytes(preset("filament", "Same", nozzle_temperature=["200"]).replace("\n", "\r\n").encode())
+        real = self.b.syncer.merge_remote
+
+        def crash_after_checkout(*a, **kw):
+            real(*a, **kw)
+            raise self.ogs_error("stopped before cleanup")
+
+        self.b.syncer.merge_remote = crash_after_checkout
+        self.assertNotEqual(self.b.sync().error, "")
+        self.b.syncer.merge_remote = real
+        path.unlink()
+        self.assertClean(self.b.sync())
+        self.assertFalse(path.exists(), "a deleted preset stays deleted")
+        self.assertNotIn("filament/Same.json", remote_files(self.remote))
+
+    def test_written_reads_more_paths_than_one_stdin_holds(self):
+        names = [f"{i:03d} " + "x" * 90 for i in range(200)]
+        for n in names:
+            self.a.save("filament", n, nozzle_temperature=["200"])
+        self.assertClean(self.a.sync())
+        paths = [f"filament/{n}.json" for n in names]
+        self.assertGreater(sum(len(p) + 2 for p in paths), 16384)
+        written = self.a.syncer.written(paths)
+        self.assertEqual(sorted(written), sorted(paths))
+        # Line ends depend on core.autocrlf and on how the test wrote the file.
+        self.assertEqual(
+            written[paths[-1]].replace(b"\r\n", b"\n"),
+            (self.a.presets / paths[-1]).read_bytes().replace(b"\r\n", b"\n"),
+        )
+
+    def test_written_bounds_every_git_call_by_one_deadline(self):
+        import orca_git_sync as ogs
+
+        self.a.save("filament", "Same", nozzle_temperature=["200"])
+        self.assertClean(self.a.sync())
+        s = self.a.syncer
+        real, seen = s.run, []
+
+        def record(name, *a, **kw):
+            seen.append((name, kw.get("timeout")))
+            return real(name, *a, **kw)
+
+        s.run = record
+        self.assertIn("filament/Same.json", s.written(["filament/Same.json"]))
+        self.assertEqual([n for n, _ in seen], ["oids", "cat_worktree"])
+        for _, timeout in seen:
+            self.assertIsNotNone(timeout)
+            self.assertLessEqual(timeout, ogs.WRITTEN_SECONDS)
+
+    def test_first_sync_keeps_a_file_already_at_the_backup_path(self):
+        self.lf_preset(self.a, "Same")
+        self.assertClean(self.a.sync())
+        crlf = preset("filament", "Same", nozzle_temperature=["200"]).replace("\n", "\r\n").encode()
+        (self.b.presets / "filament" / "Same.json").write_bytes(crlf)
+        aside = self.b.presets / "filament" / "Same.json.ogs-aside"
+        aside.write_bytes(b"not ours\n")
+        r = self.b.sync()
+        self.assertClean(r)
+        self.assertEqual(aside.read_bytes(), b"not ours\n")
+        [(_, copy)] = r.conflicts
+        self.assertEqual(json.loads((self.b.presets / copy).read_text())["nozzle_temperature"], ["200"])
+        (self.b.presets / "filament" / "Same.json").unlink()
+        self.assertClean(self.b.sync())
+        self.assertEqual(aside.read_bytes(), b"not ours\n")
+        self.assertFalse((self.b.presets / "filament" / "Same.json").exists())
 
     def test_first_sync_joins_the_remote_history(self):
         self.a.save("filament", "Same", nozzle_temperature=["200"])
@@ -403,7 +558,7 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(victim.read_text(), "precious\n")
 
     def test_folder_named_like_a_preset_in_the_repo_is_not_written(self):
-        names = ["PLA [0.4] fast", "Ünïcødé spool", "a b", "*?["]
+        names = portable(["PLA [0.4] fast", "Ünïcødé spool", "a b", "*?["])
         push_files(
             self.tmp.name,
             self.remote,
@@ -416,7 +571,7 @@ class SyncTest(unittest.TestCase):
         r = self.a.sync()
         self.assertClean(r)
         self.assertEqual(r.pulled, sorted(f"filament/{n}.json" for n in names))
-        on_disk = sorted(str(p.relative_to(self.a.presets)) for p in self.a.presets.rglob("*") if not p.is_dir())
+        on_disk = sorted(p.relative_to(self.a.presets).as_posix() for p in self.a.presets.rglob("*") if not p.is_dir())
         self.assertEqual(on_disk, sorted(f"filament/{n}.json" for n in names))
         self.assertFalse((self.a.presets / "filament" / "archive.json").exists())
 
