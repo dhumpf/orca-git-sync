@@ -260,6 +260,47 @@ class MergeTest(unittest.TestCase):
         self.assertClean(self.a.sync())
         self.assertEqual((self.a.read("filament", "PETG")["a"], self.a.read("filament", "PETG")["z"]), ("1", "9"))
 
+    def test_resume_keeps_a_preset_when_git_cannot_list_the_index(self):
+        self.open_merge()
+        self.a.save("filament", "PETG", nozzle_temperature=["250"])
+        s = self.a.syncer
+        real = s.run
+
+        def broken(name, *a, **kw):
+            if name == "oids":
+                import orca_git_sync as ogs
+
+                raise ogs.GitError("index lookup failed")
+            return real(name, *a, **kw)
+
+        s.run = broken
+        self.assertClean(self.a.sync())
+        self.assertEqual(self.a.read("filament", "PETG")["nozzle_temperature"], ["250"])
+
+    def test_resume_keeps_a_preset_saved_during_the_read_back(self):
+        self.open_merge()
+        s = self.a.syncer
+        real = s.written
+
+        def save_meanwhile(paths):
+            out = real(paths)
+            self.a.save("filament", "PETG", nozzle_temperature=["250"])
+            return out
+
+        s.written = save_meanwhile
+        r = self.a.sync()
+        self.assertClean(r)
+        self.assertEqual(self.a.read("filament", "PETG")["nozzle_temperature"], ["250"])
+        [(path, copy)] = r.conflicts
+        self.assertEqual(path, "filament/PETG.json")
+        self.assertIn('"245"', (self.a.presets / copy).read_text())
+
+    def test_a_backup_beside_a_file_that_is_not_a_preset_stays(self):
+        aside = self.a.presets / "notes.txt.ogs-aside"
+        aside.write_text("base\n")
+        self.assertClean(self.a.sync())
+        self.assertEqual(aside.read_text(), "base\n")
+
     def test_resume_after_a_crash_before_the_write_keeps_your_version(self):
         fill = {f"k{i}": str(i) for i in range(8)}
         self.local_commit({"filament/PETG.json": preset("filament", "PETG", a="0", **fill, z="0")})

@@ -387,7 +387,7 @@ class Syncer:
             self.run("init")
         self.write_config()
 
-    def run(self, name, stdin=None, check=True):
+    def run(self, name, stdin=None, check=True, timeout=GIT_TIMEOUT):
         # The host denies open() on a bare fd, which subprocess pipes use. Output goes to
         # files in plugin storage, stdin through a raw pipe so a token never hits disk.
         argv = git_argv(self.git, name)
@@ -412,7 +412,7 @@ class Syncer:
                         stdout=out,
                         stderr=err,
                         cwd=cwd,
-                        timeout=GIT_TIMEOUT,
+                        timeout=timeout,
                         start_new_session=True,
                     ).returncode
             except FileNotFoundError as e:
@@ -540,22 +540,38 @@ class Syncer:
         paths = [p for p in paths if "\n" not in p]
         if not paths:
             return {}
+        deadline = time.monotonic() + WRITTEN_SECONDS
+        # A path git cannot read back counts as edited, so the file on disk stays.
+        failed = (GitError, OSError, subprocess.SubprocessError)
         heads = []
-        for chunk in chunked(f":{p}" for p in paths):
-            heads += self.run("oids", stdin=("\n".join(chunk) + "\n").encode()).stdout.splitlines()
-        result, deadline = {}, time.monotonic() + WRITTEN_SECONDS
+        try:
+            for chunk in chunked(f":{p}" for p in paths):
+                proc = self.run("oids", stdin=("\n".join(chunk) + "\n").encode(), timeout=self.left(deadline))
+                heads += proc.stdout.splitlines()
+        except failed:
+            return {}
+        result = {}
         for path, head in zip(paths, heads, strict=False):
             oid, _, kind = head.decode().partition(" ")
-            if not kind.startswith("blob ") or time.monotonic() > deadline:
+            if not kind.startswith("blob ") or self.left(deadline) <= 0:
                 continue
-            # A path git cannot read back counts as edited, so the file on disk stays.
             try:
-                proc = self.run("cat_worktree", stdin=f"{oid} {path}\n".encode(), check=False)
-            except (GitError, subprocess.TimeoutExpired):
+                proc = self.run(
+                    "cat_worktree", stdin=f"{oid} {path}\n".encode(), check=False, timeout=self.left(deadline)
+                )
+            except failed:
                 continue
             if proc.returncode == 0 and b"\n" in proc.stdout:
                 result[path] = proc.stdout[proc.stdout.index(b"\n") + 1 : -1]
         return result
+
+    @staticmethod
+    def left(deadline):
+        return max(0.0, min(GIT_TIMEOUT, deadline - time.monotonic()))
+
+    def on_disk(self, rel):
+        target = self.work_tree / rel
+        return target.read_bytes() if target.is_file() and not target.is_symlink() else None
 
     def head_tree(self):
         out = self.run("cat", stdin=b"HEAD^{tree}\n").stdout
@@ -578,9 +594,17 @@ class Syncer:
                     src = Path(root) / name[: -len(ASIDE)]
                     if not os.path.lexists(src):
                         os.rename(Path(root) / name, src)
-                    elif src.is_file() and same_text((Path(root) / name).read_bytes(), src.read_bytes()):
+                    elif is_preset(src.relative_to(self.work_tree).as_posix()) and self.same_aside(src):
                         # Git put the same text back, so the copy could only undo a later delete.
                         (Path(root) / name).unlink()
+
+    @staticmethod
+    def same_aside(src):
+        aside = src.with_name(src.name + ASIDE)
+        try:
+            return src.is_file() and not aside.is_symlink() and same_text(aside.read_bytes(), src.read_bytes())
+        except OSError:
+            return False
 
     def write(self, rel, data):
         target = self.work_tree / rel
@@ -669,13 +693,15 @@ class Syncer:
         resolved, aside = [], []
         for p, theirs in sorted(both.items()):
             src = self.work_tree / p
-            if not same_text(local[p], theirs):
+            dst = src.with_name(src.name + ASIDE)
+            if not same_text(local[p], theirs) or (local[p] != theirs and os.path.lexists(dst)):
+                # A file already at the backup path is not ours, so a copy keeps the local bytes.
                 resolved.append((p, self.write_copy(p, local[p])))
                 src.unlink()
             elif local[p] != theirs:
                 # Same text, other line ends: put_back restores it if the merge never lands.
-                os.replace(src, src.with_name(src.name + ASIDE))
-                aside.append(src.with_name(src.name + ASIDE))
+                os.rename(src, dst)
+                aside.append(dst)
             else:
                 src.unlink()
         changed, _ = self.merge_remote()
@@ -702,8 +728,7 @@ class Syncer:
             sides, disks = {}, {}
             for path, stages in presets.items():
                 sides[path] = tuple(data.get(stages.get(n, (None, None))[1]) for n in (2, 3))
-                target = self.work_tree / path
-                disks[path] = target.read_bytes() if target.is_file() and not target.is_symlink() else None
+                disks[path] = self.on_disk(path)
             # Git's own bytes matter only for a file that matches neither side.
             unsure = sorted(p for p, d in disks.items() if d is not None and d not in sides[p])
             written = self.written(unsure) if resume else {}
@@ -711,6 +736,10 @@ class Syncer:
                 (ours, theirs), disk = sides[path], disks[path]
                 # A file saved while the merge was open differs from all the merge left behind.
                 edited = resume and disk is not None and disk not in (written.get(path), ours, theirs)
+                # A save since the read above is an edit too, so the merge does not write over it.
+                now = self.on_disk(path)
+                if now is not None and now != disk:
+                    disk, edited = now, True
                 keep = disk if edited else (ours if ours is not None else theirs)
                 if not edited and keep is not None:
                     self.write(path, keep)

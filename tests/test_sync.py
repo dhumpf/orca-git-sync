@@ -281,6 +281,38 @@ class SyncTest(unittest.TestCase):
             (self.a.presets / paths[-1]).read_bytes().replace(b"\r\n", b"\n"),
         )
 
+    def test_written_bounds_every_git_call_by_one_deadline(self):
+        import orca_git_sync as ogs
+
+        self.a.save("filament", "Same", nozzle_temperature=["200"])
+        self.assertClean(self.a.sync())
+        s = self.a.syncer
+        real, seen = s.run, []
+
+        def record(name, *a, **kw):
+            seen.append((name, kw.get("timeout")))
+            return real(name, *a, **kw)
+
+        s.run = record
+        self.assertIn("filament/Same.json", s.written(["filament/Same.json"]))
+        self.assertEqual([n for n, _ in seen], ["oids", "cat_worktree"])
+        for _, timeout in seen:
+            self.assertIsNotNone(timeout)
+            self.assertLessEqual(timeout, ogs.WRITTEN_SECONDS)
+
+    def test_first_sync_keeps_a_file_already_at_the_backup_path(self):
+        self.a.save("filament", "Same", nozzle_temperature=["200"])
+        self.assertClean(self.a.sync())
+        crlf = preset("filament", "Same", nozzle_temperature=["200"]).replace("\n", "\r\n").encode()
+        (self.b.presets / "filament" / "Same.json").write_bytes(crlf)
+        aside = self.b.presets / "filament" / "Same.json.ogs-aside"
+        aside.write_bytes(b"not ours\n")
+        r = self.b.sync()
+        self.assertClean(r)
+        self.assertEqual(aside.read_bytes(), b"not ours\n")
+        [(_, copy)] = r.conflicts
+        self.assertEqual(json.loads((self.b.presets / copy).read_text())["nozzle_temperature"], ["200"])
+
     def test_first_sync_joins_the_remote_history(self):
         self.a.save("filament", "Same", nozzle_temperature=["200"])
         self.a.save("filament", "Differs", nozzle_temperature=["210"])
