@@ -41,13 +41,14 @@ EXCLUDE = (
         ["/*"]
         + [f"!/{d}/" for d in PRESET_DIRS]
         + [f"/{d}/*" for d in PRESET_DIRS]
+        + [f"!/{d}/*/" for d in PRESET_DIRS]
         + [f"!/{d}/*.json" for d in PRESET_DIRS]
+        + [f"!/{d}/**/*.json" for d in PRESET_DIRS]
     )
     + "\n"
 )
 # A pull checks out only these paths, the rest of the remote tree stays in git.
-# The negation drops folders named like a preset and everything inside them.
-SPARSE = "".join(f"/{d}/*.json\n!/{d}/*/\n" for d in PRESET_DIRS)
+SPARSE = "".join(f"/{d}/*.json\n/{d}/**/*.json\n" for d in PRESET_DIRS)
 # Suffix for an edited leftover file moved out of git's way during a merge.
 ASIDE = ".ogs-aside"
 OWNED_ASIDES = "ogs-asides.json"
@@ -144,9 +145,9 @@ def credential_helper(system=None, exists=os.path.exists):
 
 
 def is_preset(path):
-    """Only `*.json` directly inside a preset dir is ever staged or written."""
+    """Any `*.json` inside a preset dir or its subfolders is staged or written."""
     parts = path.split("/")
-    return len(parts) == 2 and parts[0] in PRESET_DIRS and parts[1].endswith(".json")
+    return len(parts) >= 2 and parts[0] in PRESET_DIRS and parts[-1].endswith(".json")
 
 
 def clip(text, limit):
@@ -665,9 +666,14 @@ class Syncer:
     def snapshot(self):
         out = {}
         for d in PRESET_DIRS:
-            for f in (self.work_tree / d).glob("*.json"):
+            base = self.work_tree / d
+            if not base.is_dir():
+                continue
+            # Recursive search for .json
+            for f in base.rglob("*.json"):
                 if f.is_file() and not f.is_symlink():
-                    out[f"{d}/{f.name}"] = f.read_bytes()
+                    rel = f.relative_to(self.work_tree).as_posix()
+                    out[rel] = f.read_bytes()
         return out
 
     def take_remote(self, found):
