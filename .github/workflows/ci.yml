@@ -43,5 +43,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install playwright==1.65.3
-      # A hang dumps every thread's stack and exits, instead of running until the job limit.
-      - run: python -c "import faulthandler, unittest; faulthandler.dump_traceback_later(600, exit=True); unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests', '-v'])"
+      # A hang dumps every thread's stack and exits, before the job limit. The timer covers the
+      # whole suite, which takes 5 to over 10 minutes depending on the runner.
+      - run: python -c "import faulthandler, unittest; faulthandler.dump_traceback_later(1080, exit=True); unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests', '-v'])"
