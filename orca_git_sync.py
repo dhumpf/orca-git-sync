@@ -360,6 +360,46 @@ class Syncer:
         self.sticky = False
         self.adopted = []
 
+    def kept_path(self):
+        """Kept-delete notices the user has not seen yet.
+
+        The merge is committed before the notification is shown, so a notice held
+        only in memory is lost when Orca stops in between. The file sits in the
+        plugin storage next to the clone, so the next sync can still show it.
+        """
+        return self.git_dir.parent / "kept-deletes.json"
+
+    def read_kept(self):
+        """Pending notices. A missing or unreadable file is never an error."""
+        try:
+            data = json.loads(self.kept_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        items = []
+        for entry in data:
+            if isinstance(entry, list) and entry and isinstance(entry[0], str):
+                items.append((entry[0], entry[1] if len(entry) > 1 else None))
+        return items
+
+    def write_kept(self, items):
+        """Record a notice before anything can stop. A failure here never stops a sync."""
+        try:
+            path = self.kept_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".ogs-tmp")
+            tmp.write_text(json.dumps([list(i) for i in items]), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def clear_kept(self):
+        try:
+            self.kept_path().unlink()
+        except OSError:
+            pass
+
     def config(self):
         branch = self.settings["branch"] or "main"
         # An empty credential.helper clears helpers inherited from the user's git config.
@@ -924,19 +964,27 @@ class Syncer:
             self.stage()
             if (self.git_dir / "MERGE_HEAD").exists() or self.staged():
                 self.run("commit", stdin=commit_message("presets: merge, kept both versions", lines))
+        if resolved:
+            # The commit is done and the merge is closed, so nothing later can tell the
+            # user which deletes were kept unless the notice is written down now.
+            self.write_kept(self.read_kept() + resolved)
         return resolved
 
     def sync(self):
         with self.lock:
             result = SyncResult()
             self.adopted = []
+            pending = self.read_kept()
             try:
                 self.sync_into(result)
             except (GitError, OSError, subprocess.TimeoutExpired) as e:
                 result.error = str(e)
             result.skipped = list(self.skipped)
             result.sticky = self.sticky
-            result.conflicts = self.adopted + result.conflicts
+            result.conflicts = pending + self.adopted + result.conflicts
+            if not result.error:
+                # The caller shows these as the notification, so they are delivered now.
+                self.clear_kept()
             return result
 
     def sync_into(self, result):

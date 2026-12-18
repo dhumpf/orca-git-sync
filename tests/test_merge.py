@@ -156,6 +156,42 @@ class MergeTest(unittest.TestCase):
         s.run("merge", check=False)
         self.assertTrue((s.git_dir / "MERGE_HEAD").exists())
 
+    def test_kept_delete_notice_survives_a_stop_after_the_merge_commit(self):
+        """The merge commits before the notice is shown, so a stop in between loses it."""
+        self.open_merge_that_keeps_a_delete()
+        s = self.a.syncer
+        changed, resolved = s.merge_remote()  # commits the merge, then Orca stops
+        self.assertEqual(resolved, [("process/Fine.json", None)])
+        self.assertTrue(s.kept_path().exists())
+
+        import orca_git_sync as ogs
+
+        fresh = ogs.Syncer(s.work_tree, s.git_dir, s.settings, git="git")
+        r = fresh.sync()
+        self.assertClean(r)
+        self.assertEqual([p for p, _ in r.conflicts], ["process/Fine.json"])
+        self.assertFalse(fresh.kept_path().exists())
+        r2 = fresh.sync()
+        self.assertClean(r2)
+        self.assertEqual(r2.conflicts, [])
+
+    def test_unreadable_kept_delete_file_does_not_stop_a_sync(self):
+        path = self.a.syncer.kept_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json", encoding="utf-8")
+        r = self.a.sync()
+        self.assertClean(r)
+
+    def open_merge_that_keeps_a_delete(self):
+        """A merge where the remote deleted a preset this clone still has."""
+        self.local_commit({"process/Fine.json": preset("process", "Fine", layer_height="0.2")})
+        push_files(self.tmp.name, self.remote, {}, delete=["process/Fine.json"])
+        s = self.a.syncer
+        s.ensure_repo()
+        s.fetch()
+        s.run("merge", check=False)
+        self.assertTrue((s.git_dir / "MERGE_HEAD").exists())
+
     def test_open_merge_is_finished_on_the_next_sync(self):
         self.open_merge()
         self.a.save("process", "Saved meanwhile", layer_height="0.3")
