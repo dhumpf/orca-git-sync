@@ -95,6 +95,15 @@ class SandboxedConfigPage(unittest.TestCase):
         self.assertEqual(len(saves), 1)
         self.assertEqual(saves[0]["branch"], "dev")
 
+    def test_subfolder_switch_saves_a_bool(self):
+        page, frame = self.load(config_ui())
+        box = frame.locator("input[name=include_subdirs]")
+        frame.locator("#save").click()
+        box.check()
+        frame.locator("#save").click()
+        saves = self.saves(page)
+        self.assertEqual([s["include_subdirs"] for s in saves], [False, True])
+
 
 if __name__ == "__main__":
     unittest.main()

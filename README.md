@@ -19,7 +19,7 @@ Status: for OrcaSlicer 2.5 and later (the plugin API is still experimental). Run
 
 It never force-pushes. A rejected push fetches, merges and tries once more.
 
-Only `*.json` presets directly inside `filament/`, `process/` and `machine/` are synced, both ways. Orca's `.info` files hold per-account cloud ids and are left out on purpose, as are `.bak` copies and everything else in the folder. Other files in the repo stay in git and are never written to the folder.
+Only `*.json` presets directly inside `filament/`, `process/` and `machine/` are synced, both ways. With Sync subfolders on, presets in folders inside them count too, such as `filament/base/`, where Orca keeps filaments made with Create Filament. Orca's `.info` files hold per-account cloud ids and are left out on purpose, as are `.bak` copies and everything else in the folder. Other files in the repo stay in git and are never written to the folder.
 
 The git repo itself lives in the plugin's storage folder, not in Orca's preset folder, so nothing is added there.
 
@@ -31,7 +31,7 @@ Orca's plugin review lists what a plugin can touch. This is what Git Sync does w
 |---|---|---|
 | Runs git as a separate process, only the fixed commands under [Git calls](#git-calls). Each call stops after 60 s | all the sync work is git. It is looked up in the usual install places (Homebrew or Xcode on macOS, Git for Windows) and otherwise on your `PATH` | Orca asks once to allow these commands. Without that the plugin cannot sync |
 | Environment variables and the computer name | the plugin reads neither. Git starts with Orca's own environment as it is, like any program Orca starts | nothing to set. Git still reads your own global git config, except hooks, commit signing, credential helpers, HTTP redirects and links, which the clone's config switches off. A `GIT_*` variable set in Orca's environment does reach git, see [Git calls](#git-calls) |
-| Reads and writes your Orca preset folder | commits only `*.json` directly inside `filament/`, `process/` and `machine/`. A pull writes, updates or deletes only those files, plus a `(git conflict ...)` copy when both sides changed a preset. A link in the repo arrives as a plain file, and a folder named like a preset is not checked out. Links and folders in the preset folder are never read or committed as presets. Any other file in the repo stays in git and is not written to the folder. When a merge conflicts on such a file, the repo's version wins in git. Such files an older version wrote there are removed on the next pull that brings changes, unless you edited them. An edited one stays, and while a pull runs it is renamed to `<name>.ogs-aside` and put back right after, so git does not stop on it. See the exceptions below the table | pick the folder with Preset folder. Give push access to the repo only to people you trust |
+| Reads and writes your Orca preset folder | commits only `*.json` directly inside `filament/`, `process/` and `machine/`, or also in folders inside them with Sync subfolders on. A pull writes, updates or deletes only those files, plus a `(git conflict ...)` copy when both sides changed a preset. A link in the repo arrives as a plain file, and a folder named like a preset is not checked out. Links and folders in the preset folder are never read or committed as presets. Any other file in the repo stays in git and is not written to the folder. When a merge conflicts on such a file, the repo's version wins in git. Such files an older version wrote there are removed on the next pull that brings changes, unless you edited them. An edited one stays, and while a pull runs it is renamed to `<name>.ogs-aside` and put back right after, so git does not stop on it. See the exceptions below the table | pick the folder with Preset folder. Sync subfolders is off by default. Give push access to the repo only to people you trust |
 | Writes its own storage folder | the git repo with its config, a `git-<folder>-run` folder git starts in, the last git output and `sync.log` (one line per sync) live here, so no `.git` folder ends up among your presets | nothing to set. `sync.log` holds the sync summaries and git error messages, no token. The plugin never writes your global git config |
 | Talks to the repo URL you set | fetch and push through git, on start, 2 s after a save, on Sync now and on quit. HTTP redirects are not followed, so git never goes on to another address. The plugin makes no other network call | the repo URL in the config. If it redirects, sync stops with a message to set the final URL. A proxy or `insteadOf` rule in your global git config still applies |
 | Saves the token to the system credential store | the token field goes to `git credential approve` on stdin. macOS keychain, Windows Credential Manager, or libsecret on Linux. Credential helpers from your own git config are cleared for every plugin git call, so only that store gets the token. The plugin does not write it to its config, `sync.log` or any other file | use a token that can only read and write the presets repo. Revoke it at your git host, or delete it from the keychain or Credential Manager. Linux without libsecret keeps it in git's memory cache, for up to 30 days or until you log out |
@@ -40,6 +40,7 @@ Orca's plugin review lists what a plugin can touch. This is what Git Sync does w
 Exceptions to the preset folder row:
 
 - A submodule in the repo named like a preset is checked out as an empty folder. It is never read or committed.
+- A preset folder that is itself a link, such as `filament/` linked to another folder, is replaced by a real folder on a pull, as in earlier versions. Nothing is written through the link. Linked folders inside it stop the sync while Sync subfolders is on.
 - A file you name `<name>.ogs-aside` anywhere in the preset folder is taken as one the plugin set aside. The next sync renames it back to `<name>` if nothing is there.
 - If Orca rewrites an edited leftover while a pull has it set aside, and the repo changed that file too, later syncs stop with git's "local changes would be overwritten" until you remove `<name>.ogs-aside` by hand. Only clones made by 0.3.1 or older have such files.
 
@@ -58,8 +59,10 @@ Switching from a local install to Orca Cloud: remove the local copy in Plugins f
 
 | Where | What |
 |---|---|
-| Plugins > Git Sync > Config | repo URL (https), branch (default `main`), username, commit author, preset folder (empty = auto) |
+| Plugins > Git Sync > Config | repo URL (https), branch (default `main`), username, commit author, preset folder (empty = auto), Sync subfolders (default off, stays on for a clone once a sync ran with it on) |
 | the Git Sync script action | status, Sync now, and the token field |
+
+Sync subfolders stays on for a clone once a sync ran with it on, because git cannot stop checking out subfolders without deleting the presets in them. To turn it off: switch it off in the config, quit Orca, then delete the `git-<folder>` and `git-<folder>-run` folders in the plugin's storage folder, after a sync that pushed if one still works. The next sync makes a new clone. Presets in subfolders stay in your folder and in the repo but no longer sync.
 
 The token is handed to `git credential approve` and stored by the OS credential store: the macOS keychain (`osxkeychain`), the Windows Credential Manager (`manager`) or libsecret on Linux. The plugin clears the credential helpers from your own git config for its calls, so only that store gets the token, and fetch and push only read it from there. The plugin never writes it to its config or any other file. Use a token that can only read and write the presets repo.
 
@@ -82,6 +85,7 @@ The plugin reads no environment variables and passes git no environment of its o
 | `update-index -z --index-info` | a merge conflict on a file that is not a preset: put the repo's version in git without writing the folder |
 | `push -q origin` | push, never forced |
 | `credential approve` | save the token to the credential store |
+| `sparse-checkout reapply` | once after Sync subfolders is switched on, so presets the repo already has in subfolders land in the folder |
 
 Your global git hooks, commit signing, credential helpers and HTTP redirects are switched off for these calls by the clone's config, and links are checked out as plain files. A pull uses a sparse checkout, so only the preset json lands in the preset folder. The exceptions are an empty folder for a submodule named like a preset, and a file you named `*.ogs-aside`, which is renamed back. Both are listed under [What this plugin accesses](#what-this-plugin-accesses).
 

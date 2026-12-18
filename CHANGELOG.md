@@ -2,6 +2,20 @@
 
 The section for a version becomes its GitHub release notes and, as plain sentences, its Orca Cloud changelog. Keep each paragraph on one line and write each table cell as a sentence.
 
+## 0.4.4
+
+Git Sync can now sync presets in subfolders, such as `filament/base/`, where Orca keeps filaments made with Create Filament. Thanks to sihawken and woisy00, whose pull request and fork this is built on.
+
+| | |
+|---|---|
+| Sync subfolders | a new switch in the plugin config, off by default. With it on, `*.json` presets in folders inside `filament/`, `process/` and `machine/` sync both ways, like the ones directly inside. `.info` files, other files and folders named like a preset stay out, as before |
+| Switching it on | presets the repo already has in subfolders land in the folder on the next sync. A differing local file at the same path becomes the `(git conflict ...)` copy and the repo's version stays, as on a first sync |
+| Switching it off | a clone stays on once a sync ran with it on, and the sync message says so. Git cannot stop checking out subfolders without deleting the presets in them. The README says how to reset the clone |
+| Links | with Sync subfolders on, a linked folder inside `filament/`, `process/` or `machine/` stops the sync with a message that names it, since git would replace the link with a real folder. Nothing is read, committed or written through a link |
+| Permission | Orca asks once to allow the new git call `sparse-checkout reapply` |
+| Downgrade | going back to 0.4.3 or older after Sync subfolders was on removes subfolder presets from the folder on the next pull that brings changes. They stay in the repo |
+| First sync | a preset Orca saves while the first pull runs is kept. Before, the pull could act on the copy it read a moment earlier |
+
 ## 0.4.3
 
 Git Sync now runs its full test suite on Windows on every change, and that found three Windows bugs. macOS and Linux were not affected.

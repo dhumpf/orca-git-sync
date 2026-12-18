@@ -35,7 +35,7 @@ def preset(kind, name, **values):
 class Mac:
     """One simulated Mac: an Orca user preset folder plus plugin storage."""
 
-    def __init__(self, tmp, label, remote, user_id="user-1234"):
+    def __init__(self, tmp, label, remote, user_id="user-1234", **settings):
         import orca_git_sync as ogs
 
         self.root = Path(tmp) / label
@@ -46,7 +46,7 @@ class Mac:
         self.syncer = ogs.Syncer(
             self.presets,
             storage / "git",
-            {"repo_url": str(remote)},
+            {"repo_url": str(remote), **settings},
             git="git",
         )
 

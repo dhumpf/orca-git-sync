@@ -5,7 +5,7 @@
 # name = "Git Sync"
 # description = "Sync user presets (printer, filament, process) through a git repo."
 # author = "Daniel Humpf"
-# version = "0.4.3"
+# version = "0.4.4"
 # ///
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Sync OrcaSlicer user presets through git. Pull on start, commit and push on save.
@@ -26,7 +26,7 @@ from pathlib import Path, PurePosixPath
 
 import orca
 
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 PRESET_DIRS = ("filament", "process", "machine")
 TRACK_REF = "refs/ogs/remote"
 GIT_TIMEOUT = 60
@@ -34,21 +34,28 @@ DEBOUNCE_S = 2.0
 UNLOAD_WAIT_S = 90
 LOCK_POLL_S = 0.1
 
-# Only preset json is tracked. A .info holds per-account cloud ids, and a
-# lone .info reads to Orca as a cloud delete request.
-EXCLUDE = (
-    "\n".join(
-        ["/*"]
-        + [f"!/{d}/" for d in PRESET_DIRS]
-        + [f"/{d}/*" for d in PRESET_DIRS]
-        + [f"!/{d}/*/" for d in PRESET_DIRS]
-        + [f"!/{d}/*.json" for d in PRESET_DIRS]
-        + [f"!/{d}/**/*.json" for d in PRESET_DIRS]
-    )
-    + "\n"
-)
-# A pull checks out only these paths, the rest of the remote tree stays in git.
-SPARSE = "".join(f"/{d}/*.json\n/{d}/**/*.json\n" for d in PRESET_DIRS)
+
+def exclude_patterns(subdirs=False):
+    """Only preset json is tracked. A .info holds per-account cloud ids, and a
+    lone .info reads to Orca as a cloud delete request."""
+    lines = ["/*"]
+    for d in PRESET_DIRS:
+        lines += [f"!/{d}/", f"/{d}/*", f"!/{d}/*.json"]
+        if subdirs:
+            lines += [f"/{d}/**/*", f"!/{d}/**/", f"!/{d}/**/*.json", f"/{d}/**/*.json/"]
+    return "\n".join(lines) + "\n"
+
+
+def sparse_patterns(subdirs=False):
+    """A pull checks out only these paths, the rest of the remote tree stays in git.
+    The negation drops folders named like a preset and everything inside them."""
+    lines = []
+    for d in PRESET_DIRS:
+        lines.append(f"/{d}/*.json")
+        lines += [f"/{d}/**/*.json", f"!/{d}/**/*.json/**"] if subdirs else [f"!/{d}/*/"]
+    return "\n".join(lines) + "\n"
+
+
 # Suffix for an edited leftover file moved out of git's way during a merge.
 ASIDE = ".ogs-aside"
 OWNED_ASIDES = "ogs-asides.json"
@@ -74,6 +81,8 @@ GIT_ARGS = {
     "cat_worktree": ["cat-file", "--batch", "--filters"],
     "push": ["push", "-q", "origin"],
     "credential": ["credential", "approve"],
+    # Checks out repo presets that a wider pattern set now covers. Never run to narrow it.
+    "sparse_reapply": ["sparse-checkout", "reapply"],
 }
 
 # Commit messages stay well under the 16 KB stdin cap of run().
@@ -108,6 +117,7 @@ DEFAULT_CONFIG = {
     "author_name": "",
     "author_email": "",
     "preset_folder": "",
+    "include_subdirs": False,
 }
 
 
@@ -144,10 +154,17 @@ def credential_helper(system=None, exists=os.path.exists):
     return "cache --timeout=2592000"
 
 
-def is_preset(path):
-    """Any `*.json` inside a preset dir or its subfolders is staged or written."""
+def is_preset(path, subdirs=False):
+    """Only `*.json` inside a preset dir is ever staged or written. Subfolders count only with subdirs."""
     parts = path.split("/")
-    return len(parts) >= 2 and parts[0] in PRESET_DIRS and parts[-1].endswith(".json")
+    folders = parts[1:-1]
+    return (
+        len(parts) >= 2
+        and parts[0] in PRESET_DIRS
+        and parts[-1].endswith(".json")
+        and (subdirs or not folders)
+        and all(f and f not in (".", "..") and not f.endswith(".json") for f in folders)
+    )
 
 
 def clip(text, limit):
@@ -247,6 +264,7 @@ class SyncResult:
     offline: bool = False
     error: str = ""
     skipped: list = field(default_factory=list)
+    sticky: bool = False
 
     def summary(self):
         if self.error:
@@ -264,6 +282,8 @@ class SyncResult:
             parts.append("pushed")
         if self.skipped:
             parts.append(f"skipped {len(self.skipped)} link(s) or folder(s) named like a preset")
+        if self.sticky:
+            parts.append("Sync subfolders stays on for this clone, see the README to reset it")
         return "Git Sync: " + (", ".join(parts) if parts else "up to date")
 
 
@@ -336,6 +356,9 @@ class Syncer:
         # git runs here. A .git file points at the clone, so git finds it without env or argv.
         self.run_dir = self.git_dir.with_name(self.git_dir.name + "-run")
         self.skipped = []
+        self.subdirs = self.settings["include_subdirs"] in (True, "true")
+        self.sticky = False
+        self.adopted = []
 
     def config(self):
         branch = self.settings["branch"] or "main"
@@ -443,13 +466,77 @@ class Syncer:
             raise GitError(f"preset folder {self.work_tree} does not exist")
         self.prepare()
         self.hooks_dir.mkdir(parents=True, exist_ok=True)
-        exclude = self.git_dir / "info" / "exclude"
-        exclude.parent.mkdir(parents=True, exist_ok=True)
-        if not exclude.exists() or exclude.read_text() != EXCLUDE:
-            exclude.write_text(EXCLUDE)
+        (self.git_dir / "info").mkdir(parents=True, exist_ok=True)
         sparse = self.git_dir / "info" / "sparse-checkout"
-        if not sparse.exists() or sparse.read_text() != SPARSE:
-            sparse.write_text(SPARSE)
+        old = sparse.read_text() if sparse.exists() else None
+        # Once on, a clone stays on: a narrower set makes the next merge delete what it no longer covers.
+        if not self.subdirs and old is not None and "/**/" in old:
+            self.subdirs = self.sticky = True
+        exclude = self.git_dir / "info" / "exclude"
+        text = exclude_patterns(self.subdirs)
+        if not exclude.exists() or exclude.read_text() != text:
+            exclude.write_text(text)
+        if self.subdirs:
+            self.check_links()
+        text = sparse_patterns(self.subdirs)
+        if old != text:
+            sparse.write_text(text)
+        # Repo presets in subfolders stay skip-worktree until a reapply. The marker goes last,
+        # so a reapply that stops for any reason runs again next sync.
+        applied = self.git_dir / "ogs-sparse-applied"
+        if self.subdirs and self.has_head() and not (applied.exists() and applied.read_text() == text):
+            # Once per pattern set, so a reapply that keeps failing never touches a later edit.
+            adopted = self.git_dir / "ogs-adopted"
+            if not (self.git_dir / "MERGE_HEAD").exists() and not (adopted.exists() and adopted.read_text() == text):
+                self.adopt()
+                self.replace_text(adopted, text)
+            proc = self.run("sparse_reapply", check=False)
+            if proc.returncode != 0:
+                err = proc.stderr.decode(errors="replace").strip()
+                raise GitError(f"git sparse-checkout reapply: {err}. Update git to 2.27 or later{self.reset_hint()}")
+            self.replace_text(applied, text)
+
+    def reset_hint(self):
+        return ", or reset the clone as the README says" if self.sticky else ""
+
+    def adopt(self):
+        """A subfolder file git did not check out yet: like a first sync, the repo's version stays
+        and a differing local one becomes the copy."""
+        # git status lists a changed file it sees. One it hides is skip-worktree. Bytes read
+        # first, so a save in between shows in status and is left alone.
+        snap = self.snapshot()
+        seen = {e[3:] for e in self.status()}
+        local = {p: b for p, b in snap.items() if p.count("/") > 1 and p not in seen}
+        index = self.blobs([f":{p}" for p in local])
+        for p, mine in sorted(local.items()):
+            theirs = index.get(f":{p}")
+            if theirs is not None and not same_text(mine, theirs):
+                self.adopted.append((p, self.write_copy(p, mine)))
+                self.write(p, theirs)
+
+    @staticmethod
+    def is_link(path):
+        return path.is_symlink() or path.is_junction()
+
+    def check_links(self):
+        """Git replaces a linked folder with a real one when it checks out a subfolder preset."""
+        for d in PRESET_DIRS:
+            if self.is_link(self.work_tree / d):
+                continue
+            for root, dirs, _files in os.walk(self.work_tree / d):
+                for name in dirs:
+                    if self.is_link(Path(root) / name):
+                        rel = (Path(root) / name).relative_to(self.work_tree).as_posix()
+                        raise GitError(f"{rel} is a link. Sync subfolders needs a real folder there{self.reset_hint()}")
+
+    def safe_path(self, rel):
+        """No link or file on the way to rel, and rel itself is no link."""
+        here = self.work_tree
+        for part in rel.split("/")[:-1]:
+            here = here / part
+            if self.is_link(here) or (os.path.lexists(here) and not here.is_dir()):
+                return False
+        return not self.is_link(self.work_tree / rel)
 
     def has_head(self):
         return self.run("head", check=False).returncode == 0
@@ -460,9 +547,9 @@ class Syncer:
     def changes(self):
         """Preset paths with changes. Other files, links and folders are never staged."""
         found, self.skipped = [], []
-        for path in (e[3:] for e in self.status() if is_preset(e[3:])):
+        for path in (e[3:] for e in self.status() if is_preset(e[3:], self.subdirs)):
             target = self.work_tree / path
-            if target.is_symlink() or (target.exists() and not target.is_file()):
+            if not self.safe_path(path) or (target.exists() and not target.is_file()):
                 self.skipped.append(path)
             else:
                 found.append(path)
@@ -578,7 +665,7 @@ class Syncer:
 
     def on_disk(self, rel):
         target = self.work_tree / rel
-        return target.read_bytes() if target.is_file() and not target.is_symlink() else None
+        return target.read_bytes() if self.safe_path(rel) and target.is_file() else None
 
     def head_tree(self):
         out = self.run("cat", stdin=b"HEAD^{tree}\n").stdout
@@ -587,7 +674,7 @@ class Syncer:
     def set_aside(self):
         """Move edited files git still tracks but no longer checks out, so a merge cannot stop on them."""
         for e in self.status():
-            if e[0] == " " and e[1] in "MT" and not is_preset(e[3:]):
+            if e[0] == " " and e[1] in "MT" and not is_preset(e[3:], self.subdirs):
                 src = self.work_tree / e[3:]
                 dst = src.with_name(src.name + ASIDE)
                 if os.path.lexists(src) and not os.path.lexists(dst):
@@ -596,14 +683,15 @@ class Syncer:
     def put_back(self):
         """Set-aside files go back where they were. A preset backup is touched only if Git Sync made it."""
         owned, head = self.owned_asides(), None
-        for root, _dirs, files in os.walk(self.work_tree):
+        for root, dirs, files in os.walk(self.work_tree):
+            dirs[:] = [n for n in dirs if not self.is_link(Path(root) / n)]
             for name in files:
                 if not name.endswith(ASIDE):
                     continue
                 aside = Path(root) / name
                 src = aside.with_name(name[: -len(ASIDE)])
                 rel = src.relative_to(self.work_tree).as_posix()
-                if is_preset(rel):
+                if is_preset(rel, self.subdirs):
                     if rel not in owned:
                         continue
                     head = self.has_head() if head is None else head
@@ -627,6 +715,8 @@ class Syncer:
         self.replace_text(self.git_dir / OWNED_ASIDES, json.dumps(sorted(paths)))
 
     def write(self, rel, data):
+        if not self.safe_path(rel):
+            raise GitError(f"{rel} is below a link or a file. Git Sync never writes through one")
         target = self.work_tree / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(target.name + ".ogs-tmp")
@@ -648,6 +738,10 @@ class Syncer:
         p = PurePosixPath(rel)
         stamp = datetime.datetime.now().strftime("%Y-%m-%d %H%M")
         new_rel = str(p.with_name(f"{p.stem} (git conflict {stamp}){p.suffix}"))
+        n = 1
+        while os.path.lexists(self.work_tree / new_rel):
+            n += 1
+            new_rel = str(p.with_name(f"{p.stem} (git conflict {stamp} {n}){p.suffix}"))
         old, new = p.stem, PurePosixPath(new_rel).stem
         try:
             doc = json.loads(data)
@@ -666,14 +760,15 @@ class Syncer:
     def snapshot(self):
         out = {}
         for d in PRESET_DIRS:
-            base = self.work_tree / d
-            if not base.is_dir():
+            if self.is_link(self.work_tree / d):
                 continue
-            # Recursive search for .json
-            for f in base.rglob("*.json"):
-                if f.is_file() and not f.is_symlink():
+            for root, dirs, files in os.walk(self.work_tree / d):
+                dirs[:] = [n for n in dirs if self.subdirs and not self.is_link(Path(root) / n)]
+                for name in files:
+                    f = Path(root) / name
                     rel = f.relative_to(self.work_tree).as_posix()
-                    out[rel] = f.read_bytes()
+                    if is_preset(rel, self.subdirs) and f.is_file() and not f.is_symlink():
+                        out[rel] = f.read_bytes()
         return out
 
     def take_remote(self, found):
@@ -719,6 +814,13 @@ class Syncer:
         for p, theirs in sorted(both.items()):
             src = self.work_tree / p
             dst = src.with_name(src.name + ASIDE)
+            # Orca may have saved since the snapshot. Act on the bytes on disk now.
+            now = self.on_disk(p)
+            if now is None:
+                # Deleted since the snapshot: nothing left to keep, the repo's version lands.
+                del both[p]
+                continue
+            local[p] = now
             if p in owned and os.path.lexists(dst) and same_text(local[p], theirs):
                 # A stopped first sync left our backup, it still holds the local bytes.
                 src.unlink()
@@ -744,7 +846,11 @@ class Syncer:
 
     def finish_merge(self, found, resume):
         # Only regular preset files are written. Links, submodules and other paths go to take_remote.
-        presets = {p: s for p, s in found.items() if is_preset(p) and all(m.startswith("100") for m, _ in s.values())}
+        presets = {
+            p: s
+            for p, s in found.items()
+            if is_preset(p, self.subdirs) and all(m.startswith("100") for m, _ in s.values())
+        }
         outside = {p: os.path.lexists(self.work_tree / p) for p in found if p not in presets}
         if not resume:
             # -X ours never leaves conflict markers in a preset file. Orca
@@ -795,11 +901,14 @@ class Syncer:
     def sync(self):
         with self.lock:
             result = SyncResult()
+            self.adopted = []
             try:
                 self.sync_into(result)
             except (GitError, OSError, subprocess.TimeoutExpired) as e:
                 result.error = str(e)
             result.skipped = list(self.skipped)
+            result.sticky = self.sticky
+            result.conflicts = self.adopted + result.conflicts
             return result
 
     def sync_into(self, result):
@@ -928,7 +1037,7 @@ CONFIG_UI = r"""<!doctype html><html><head><meta charset="utf-8"><style>
 body { margin: 0; padding: 14px; }
 label { display: block; margin: 0 0 10px; }
 label span { display: block; margin-bottom: 3px; font-weight: 600; }
-input { width: 100%; box-sizing: border-box; padding: 5px; font: inherit; }
+input:not([type=checkbox]) { width: 100%; box-sizing: border-box; padding: 5px; font: inherit; }
 small { color: GrayText; }
 </style></head><body>
 <div id="f">
@@ -938,6 +1047,7 @@ small { color: GrayText; }
 <label><span>Commit author name</span><input name="author_name" placeholder="OrcaSlicer"></label>
 <label><span>Commit author email</span><input name="author_email"></label>
 <label><span>Preset folder</span><input name="preset_folder" placeholder="auto"><small>Folder name under user/. Empty picks the one Orca loads.</small></label>
+<label><input name="include_subdirs" type="checkbox"> Sync subfolders<small style="display: block">Also sync presets in folders inside filament/, process/ and machine/, such as filament/base/ for custom filaments.</small></label>
 <button type="button" id="save">Save</button> <small id="msg"></small>
 </div><script>
 // No form: Orca sandboxes this page without allow-forms, and WebView2 then never fires submit.
@@ -946,12 +1056,15 @@ const fields = [...document.querySelectorAll('input[name]')];
 // Orca sends the stored config back only after a save that worked.
 let awaiting = false, timer = 0;
 orca.onConfig(cfg => {
-  for (const el of fields) el.value = cfg[el.name] || '';
+  for (const el of fields) {
+    if (el.type === 'checkbox') el.checked = cfg[el.name] === true || cfg[el.name] === 'true';
+    else el.value = cfg[el.name] || '';
+  }
   if (awaiting) { awaiting = false; clearTimeout(timer); $('msg').textContent = 'Saved.'; }
 });
 function save() {
   const cfg = {};
-  for (const el of fields) cfg[el.name] = el.value.trim();
+  for (const el of fields) cfg[el.name] = el.type === 'checkbox' ? el.checked : el.value.trim();
   awaiting = true;
   clearTimeout(timer);
   $('msg').textContent = 'Saving';
