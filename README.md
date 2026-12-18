@@ -41,6 +41,7 @@ Exceptions to the preset folder row:
 
 - A submodule in the repo named like a preset is checked out as an empty folder. It is never read or committed.
 - A preset folder that is itself a link, such as `filament/` linked to another folder, is replaced by a real folder on a pull, as in earlier versions. Nothing is written through the link. Linked folders inside it stop the sync while Sync subfolders is on.
+- With Sync subfolders on, a file inside `filament/`, `process/` or `machine/` that has the name of a folder in the repo stops the sync, since git would replace it with that folder. Move the file away to sync.
 - A file you name `<name>.ogs-aside` anywhere in the preset folder is taken as one the plugin set aside. The next sync renames it back to `<name>` if nothing is there.
 - If Orca rewrites an edited leftover while a pull has it set aside, and the repo changed that file too, later syncs stop with git's "local changes would be overwritten" until you remove `<name>.ogs-aside` by hand. Only clones made by 0.3.1 or older have such files.
 

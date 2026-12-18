@@ -12,6 +12,7 @@ Git Sync can now sync presets in subfolders, such as `filament/base/`, where Orc
 | Switching it on | presets the repo already has in subfolders land in the folder on the next sync. A differing local file at the same path becomes the `(git conflict ...)` copy and the repo's version stays, as on a first sync |
 | Switching it off | a clone stays on once a sync ran with it on, and the sync message says so. Git cannot stop checking out subfolders without deleting the presets in them. The README says how to reset the clone |
 | Links | with Sync subfolders on, a linked folder inside `filament/`, `process/` or `machine/` stops the sync with a message that names it, since git would replace the link with a real folder. Nothing is read, committed or written through a link |
+| Files in the way | with Sync subfolders on, a file that has the name of a folder in the repo, such as a file named `base` inside `filament/`, stops the sync with a message that names it, since git would replace the file with the folder |
 | Permission | Orca asks once to allow the new git call `sparse-checkout reapply` |
 | Downgrade | going back to 0.4.3 or older after Sync subfolders was on removes subfolder presets from the folder on the next pull that brings changes. They stay in the repo |
 | First sync | a preset Orca saves while the first pull runs is kept. Before, the pull could act on the copy it read a moment earlier |

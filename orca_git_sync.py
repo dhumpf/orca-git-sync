@@ -487,6 +487,7 @@ class Syncer:
         if self.subdirs and self.has_head() and not (applied.exists() and applied.read_text() == text):
             # Once per pattern set, so a reapply that keeps failing never touches a later edit.
             adopted = self.git_dir / "ogs-adopted"
+            self.check_blockers("HEAD")
             if not (self.git_dir / "MERGE_HEAD").exists() and not (adopted.exists() and adopted.read_text() == text):
                 self.adopt()
                 self.replace_text(adopted, text)
@@ -508,9 +509,11 @@ class Syncer:
         seen = {e[3:] for e in self.status()}
         local = {p: b for p, b in snap.items() if p.count("/") > 1 and p not in seen}
         index = self.blobs([f":{p}" for p in local])
-        for p, mine in sorted(local.items()):
+        for p in sorted(local):
             theirs = index.get(f":{p}")
-            if theirs is not None and not same_text(mine, theirs):
+            # Read again, so a save during the object read goes to the copy.
+            mine = self.on_disk(p)
+            if theirs is not None and mine is not None and not same_text(mine, theirs):
                 self.adopted.append((p, self.write_copy(p, mine)))
                 self.write(p, theirs)
 
@@ -528,6 +531,27 @@ class Syncer:
                     if self.is_link(Path(root) / name):
                         rel = (Path(root) / name).relative_to(self.work_tree).as_posix()
                         raise GitError(f"{rel} is a link. Sync subfolders needs a real folder there{self.reset_hint()}")
+
+    def check_blockers(self, rev):
+        """Git deletes a file that sits where rev has a folder, so the sync stops first."""
+        names = []
+        for d in PRESET_DIRS:
+            if self.is_link(self.work_tree / d):
+                continue
+            for root, dirs, files in os.walk(self.work_tree / d):
+                dirs[:] = [n for n in dirs if not n.endswith(".json") and not self.is_link(Path(root) / n)]
+                for name in files:
+                    rel = (Path(root) / name).relative_to(self.work_tree).as_posix()
+                    if not name.endswith(".json") and "\n" not in rel and rel.isprintable():
+                        names.append(rel)
+        for chunk in chunked(f"{rev}:{p}" for p in names):
+            out = self.run("oids", stdin=("\n".join(chunk) + "\n").encode()).stdout
+            for query, head in zip(chunk, out.split(b"\n"), strict=False):
+                rel = query[len(rev) + 1 :]
+                # A found object reads "<oid> <type> <size>", a missing one "<name> missing".
+                parts = head.split(b" ")
+                if parts[-1].isdigit() and parts[1] == b"tree":
+                    raise GitError(f"{rel} is a file, but the repo has a folder there. Move the file away to sync")
 
     def safe_path(self, rel):
         """No link or file on the way to rel, and rel itself is no link."""
@@ -786,6 +810,8 @@ class Syncer:
 
     def merge_remote(self, resume=False):
         """Merge the fetched branch, or finish a merge left open. Returns (changed paths, [(path, copy)])."""
+        if self.subdirs and not resume:
+            self.check_blockers(TRACK_REF)
         before = self.snapshot()
         resolved = []
         if not self.has_head():
@@ -806,6 +832,8 @@ class Syncer:
 
     def join_remote(self):
         """First pull of a clone with no history: the repo's preset wins, a differing local one becomes the copy."""
+        if self.subdirs:
+            self.check_blockers(TRACK_REF)
         local = self.snapshot()
         remote = self.blobs([f"{TRACK_REF}:{p}" for p in local])
         both = {p: remote[f"{TRACK_REF}:{p}"] for p in local if f"{TRACK_REF}:{p}" in remote}

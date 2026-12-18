@@ -1,12 +1,11 @@
 """Presets in subfolders, such as filament/base/, synced only with include_subdirs on."""
 
 import os
-import shutil
 import unittest
 from pathlib import Path
 
 import fake_orca
-from helpers import Mac, bare_repo, isolate_home, preset, push_files, remote_file, remote_files, tmpdir
+from helpers import Mac, bare_repo, isolate_home, preset, push_files, remote_file, remote_files, rmtree, tmpdir
 
 
 class SubdirsTest(unittest.TestCase):
@@ -144,8 +143,8 @@ class SubdirsTest(unittest.TestCase):
         kept = self.base(self.a, "Kept", nozzle_temperature=["200"])
         self.assertClean(self.a.sync())
         self.switch(self.a, False)
-        shutil.rmtree(self.a.syncer.git_dir)
-        shutil.rmtree(self.a.syncer.run_dir)
+        rmtree(self.a.syncer.git_dir)
+        rmtree(self.a.syncer.run_dir)
         r = self.a.sync()
         self.assertClean(r)
         self.assertFalse(r.sticky)
@@ -249,6 +248,68 @@ class SubdirsTest(unittest.TestCase):
         self.assertIn('"2"', (self.b.presets / "filament" / "base" / "S.json").read_text())
         self.assertIn('"old"', (self.b.presets / r.conflicts[0][1]).read_text())
         self.assertIn('"2"', remote_file(self.remote, "filament/base/S.json"))
+
+    def test_a_save_during_adoption_goes_to_the_copy(self):
+        self.base(self.a, "S", nozzle_temperature=["1"])
+        self.assertClean(self.a.sync())
+        self.switch(self.b, False)
+        self.assertClean(self.b.sync())
+        path = self.base(self.b, "S", nozzle_temperature=["old"])
+        self.switch(self.b, True)
+        blobs = self.b.syncer.blobs
+        saved = []
+
+        def save_then_read(names):
+            if not saved and ":filament/base/S.json" in names:
+                path.write_text(preset("filament", "S", nozzle_temperature=["new"]))
+                saved.append(True)
+            return blobs(names)
+
+        self.b.syncer.blobs = save_then_read
+        r = self.b.sync()
+        self.assertClean(r)
+        self.assertEqual(saved, [True])
+        self.assertEqual([p for p, _ in r.conflicts], ["filament/base/S.json"])
+        self.assertIn('"new"', (self.b.presets / r.conflicts[0][1]).read_text())
+        self.assertIn('"1"', path.read_text())
+
+    def test_a_file_where_the_repo_has_a_folder_stops_the_merge(self):
+        self.base(self.a, "X", nozzle_temperature=["200"])
+        self.assertClean(self.a.sync())
+        blocker = self.b.presets / "filament" / "base"
+        blocker.write_text("notes\n")
+        r = self.b.sync()
+        self.assertIn("filament/base is a file", r.error)
+        self.assertEqual(blocker.read_text(), "notes\n")
+
+    def test_a_file_where_the_repo_has_a_folder_stops_the_first_pull(self):
+        (self.a.presets / "filament" / "S.json").write_text(preset("filament", "S", nozzle_temperature=["1"]))
+        self.base(self.a, "X", nozzle_temperature=["200"])
+        self.assertClean(self.a.sync())
+        mine = self.b.presets / "filament" / "S.json"
+        mine.write_text(preset("filament", "S", nozzle_temperature=["2"]))
+        blocker = self.b.presets / "filament" / "base"
+        blocker.write_text("notes\n")
+        r = self.b.sync()
+        self.assertIn("filament/base is a file", r.error)
+        self.assertEqual(blocker.read_text(), "notes\n")
+        self.assertIn('"2"', mine.read_text())
+        self.assertEqual(sorted(p.name for p in mine.parent.iterdir()), ["S.json", "base"])
+
+    def test_a_file_where_the_repo_has_a_folder_stops_the_reapply(self):
+        self.base(self.a, "X", nozzle_temperature=["200"])
+        self.assertClean(self.a.sync())
+        self.switch(self.b, False)
+        self.assertClean(self.b.sync())
+        blocker = self.b.presets / "filament" / "base"
+        blocker.write_text("notes\n")
+        self.switch(self.b, True)
+        r = self.b.sync()
+        self.assertIn("filament/base is a file", r.error)
+        self.assertEqual(blocker.read_text(), "notes\n")
+        blocker.unlink()
+        self.assertClean(self.b.sync())
+        self.assertTrue((blocker / "X.json").is_file())
 
     def test_a_delete_during_the_first_pull_is_no_error(self):
         self.base(self.a, "Gone", nozzle_temperature=["200"])

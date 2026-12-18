@@ -1,5 +1,7 @@
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,8 @@ def isolate_home(tmp):
     home.mkdir(exist_ok=True)
     os.environ["HOME"] = str(home)
     os.environ["XDG_CONFIG_HOME"] = str(home / ".config")
+    # Background gc must finish before tearDown deletes the repos.
+    (home / ".gitconfig").write_text("[gc]\n\tautoDetach = false\n[maintenance]\n\tautoDetach = false\n")
 
 
 def bare_repo(tmp, name="remote.git"):
@@ -74,6 +78,17 @@ def remote_log(remote):
 
 def tmpdir():
     return tempfile.TemporaryDirectory(prefix="ogs-test-")
+
+
+def rmtree(path):
+    """Delete a git dir on Windows too, where git keeps its objects read-only."""
+
+    def writable(func, p, _):
+        os.chmod(p, stat.S_IMODE(os.stat(p).st_mode) | stat.S_IWRITE)
+        func(p)
+
+    key = "onexc" if sys.version_info >= (3, 12) else "onerror"
+    shutil.rmtree(path, **{key: writable})
 
 
 def push_files(tmp, remote, files, delete=()):
