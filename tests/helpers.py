@@ -108,6 +108,15 @@ def push_files(tmp, remote, files, delete=()):
     subprocess.run(git + ["push", "-q", "origin", "HEAD:main"], check=True, capture_output=True)
 
 
+def remote_message(remote):
+    out = subprocess.run(
+        ["git", "--git-dir", str(remote), "log", "-1", "--format=%B", "main"],
+        capture_output=True,
+        text=True,
+    )
+    return out.stdout
+
+
 def remote_files(remote):
     out = subprocess.run(
         ["git", "-c", "core.quotePath=false", "--git-dir", str(remote), "ls-tree", "-r", "--name-only", "main"],

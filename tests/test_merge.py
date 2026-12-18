@@ -16,6 +16,7 @@ from helpers import (
     remote_file,
     remote_files,
     remote_log,
+    remote_message,
     tmpdir,
 )
 
@@ -349,6 +350,198 @@ class MergeTest(unittest.TestCase):
         self.assertEqual(self.a.read("process", "Fine Draft")["layer_height"], "0.24")
         self.assertIn('"0.24"', remote_file(self.remote, "process/Fine Draft.json"))
         self.assertSettled()
+
+    def test_resume_keeps_a_delete_made_while_the_merge_was_open(self):
+        base = preset("process", "Fine Draft", layer_height="0.2")
+        self.local_commit({"process/Fine Draft.json": base})
+        push_files(self.tmp.name, self.remote, {"process/Fine Draft.json": base})
+        raw_git(self.a, "fetch", "-q", str(self.remote), "+refs/heads/main:refs/ogs/remote")
+        raw_git(self.a, "merge", "-q", "refs/ogs/remote")
+        self.local_commit({"process/Fine Draft.json": preset("process", "Fine Draft", layer_height="0.24")})
+        push_files(self.tmp.name, self.remote, {}, delete=["process/Fine Draft.json"])
+        s = self.a.syncer
+        s.ensure_repo()
+        s.fetch()
+        s.run("merge", check=False)
+        self.assertTrue((s.git_dir / "MERGE_HEAD").exists())
+        (self.a.presets / "process" / "Fine Draft.json").unlink()
+        r = self.a.sync()
+        self.assertClean(r)
+        self.assertEqual(r.conflicts, [])
+        self.assertFalse((self.a.presets / "process" / "Fine Draft.json").exists())
+        self.assertNotIn("process/Fine Draft.json", remote_files(self.remote))
+        self.assertTrue(any(line.endswith(" presets: merge") for line in remote_log(self.remote)))
+        self.assertFalse(any("kept both" in line for line in remote_log(self.remote)))
+        self.assertSettled()
+
+    def open_merge_on_a_both_edit(self):
+        """Both machines edited P and another preset stopped the merge. The user then deleted P."""
+        base = preset("process", "Fine Draft", layer_height="0.2")
+        p = preset("process", "P", layer_height="0.1")
+        self.local_commit({"process/Fine Draft.json": base, "process/P.json": p})
+        push_files(self.tmp.name, self.remote, {"process/Fine Draft.json": base, "process/P.json": p})
+        raw_git(self.a, "fetch", "-q", str(self.remote), "+refs/heads/main:refs/ogs/remote")
+        raw_git(self.a, "merge", "-q", "refs/ogs/remote")
+        self.local_commit(
+            {
+                "process/Fine Draft.json": preset("process", "Fine Draft", layer_height="0.24"),
+                "process/P.json": preset("process", "P", layer_height="0.3"),
+            }
+        )
+        push_files(
+            self.tmp.name,
+            self.remote,
+            {"process/P.json": preset("process", "P", layer_height="0.4")},
+            delete=["process/Fine Draft.json"],
+        )
+        s = self.a.syncer
+        s.ensure_repo()
+        s.fetch()
+        s.run("merge", check=False)
+        self.assertTrue((s.git_dir / "MERGE_HEAD").exists())
+        (self.a.presets / "process" / "P.json").unlink()
+
+    def assertBothEditDeleteKept(self, r):
+        self.assertClean(r)
+        [(path, copy)] = r.deleted
+        self.assertEqual(path, "process/P.json")
+        self.assertFalse((self.a.presets / path).exists())
+        self.assertIn('"0.4"', (self.a.presets / copy).read_text())
+        self.assertNotIn(path, remote_files(self.remote))
+        self.assertSettled()
+
+    def test_resume_keeps_a_delete_of_a_preset_both_edited(self):
+        self.open_merge_on_a_both_edit()
+        self.assertBothEditDeleteKept(self.a.sync())
+
+    def test_resume_keeps_a_delete_staged_before_a_failed_commit(self):
+        import orca_git_sync as ogs
+
+        self.open_merge_on_a_both_edit()
+        s = self.a.syncer
+        run = s.run
+
+        def fail_commit(name, *args, **kwargs):
+            if name == "commit":
+                raise ogs.GitError("commit stopped")
+            return run(name, *args, **kwargs)
+
+        s.run = fail_commit
+        self.assertIn("commit stopped", self.a.sync().error)
+        s.run = run
+        self.assertBothEditDeleteKept(self.a.sync())
+        self.assertFalse((s.git_dir / ogs.MERGE_DELETES).exists())
+
+    def test_a_preset_saved_again_after_a_failed_commit_is_kept(self):
+        import orca_git_sync as ogs
+
+        self.open_merge_on_a_both_edit()
+        s = self.a.syncer
+        run = s.run
+
+        def fail_commit(name, *args, **kwargs):
+            if name == "commit":
+                raise ogs.GitError("commit stopped")
+            return run(name, *args, **kwargs)
+
+        s.run = fail_commit
+        self.assertIn("commit stopped", self.a.sync().error)
+        s.run = run
+        (self.a.presets / "process" / "P.json").write_text(preset("process", "P", layer_height="0.5"))
+        r = self.a.sync()
+        self.assertClean(r)
+        self.assertEqual(r.deleted, [])
+        self.assertIn('"0.5"', remote_file(self.remote, "process/P.json"))
+        merged = subprocess.run(
+            ["git", "--git-dir", str(self.remote), "show", "main^{/presets: merge}:process/P.json"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn('"0.5"', merged.stdout, merged.stderr)
+        self.assertSettled()
+
+    def test_an_edited_copy_is_not_named_as_the_remote_version(self):
+        self.open_merge_on_a_repo_edit()
+        s = self.a.syncer
+        stale = s.write_copy("filament/PETG.json", preset("filament", "PETG", nozzle_temperature=["1"]).encode())
+        r = self.a.sync()
+        [(_, copy)] = r.deleted
+        self.assertNotEqual(copy, stale)
+        self.assertIn('"245"', (self.a.presets / copy).read_text())
+
+    def test_resume_brings_back_a_preset_git_never_wrote(self):
+        """Control: a missing preset the index does not hold as a conflict is the merge's to write."""
+        base = preset("process", "Fine Draft", layer_height="0.2")
+        self.local_commit({"process/Fine Draft.json": base})
+        push_files(self.tmp.name, self.remote, {"process/Fine Draft.json": base})
+        raw_git(self.a, "fetch", "-q", str(self.remote), "+refs/heads/main:refs/ogs/remote")
+        raw_git(self.a, "merge", "-q", "refs/ogs/remote")
+        self.local_commit({"process/Fine Draft.json": preset("process", "Fine Draft", layer_height="0.24")})
+        push_files(self.tmp.name, self.remote, {}, delete=["process/Fine Draft.json"])
+        s = self.a.syncer
+        s.ensure_repo()
+        s.fetch()
+        s.run("merge", check=False)
+        (self.a.presets / "process" / "Fine Draft.json").unlink()
+        raw_git(self.a, "rm", "-q", "--cached", "process/Fine Draft.json")
+        r = self.a.sync()
+        self.assertClean(r)
+        self.assertEqual(self.a.read("process", "Fine Draft")["layer_height"], "0.24")
+        self.assertIn('"0.24"', remote_file(self.remote, "process/Fine Draft.json"))
+        self.assertSettled()
+
+    def open_merge_on_a_repo_edit(self):
+        """This machine deleted PETG, the repo edited it, the merge stopped and the user deleted it again."""
+        self.local_commit({"filament/PLA.info": "local ids\n"}, delete=["filament/PETG.json"])
+        push_files(
+            self.tmp.name,
+            self.remote,
+            {"filament/PETG.json": preset("filament", "PETG", nozzle_temperature=["245"])},
+            delete=["filament/PLA.info"],
+        )
+        s = self.a.syncer
+        s.ensure_repo()
+        s.fetch()
+        s.run("merge", check=False)
+        self.assertTrue((s.git_dir / "MERGE_HEAD").exists())
+        (self.a.presets / "filament" / "PETG.json").unlink()
+
+    def assertDeleteKept(self, r, copy):
+        import orca_git_sync as ogs
+
+        path = "filament/PETG.json"
+        self.assertClean(r)
+        self.assertEqual(r.conflicts, [])
+        self.assertEqual(r.deleted, [(path, copy)])
+        self.assertFalse((self.a.presets / path).exists())
+        self.assertIn('"245"', (self.a.presets / copy).read_text())
+        self.assertEqual([f for f in self.a.files("filament") if "PETG" in f], [copy.split("/")[1]])
+        self.assertNotIn("both versions", r.summary())
+        stem = copy.split("/")[1][: -len(".json")]
+        self.assertTrue(
+            ogs.GitSync.message(r, False).endswith(
+                f"1 deleted here, the other machine's version kept, pushed. Deleted here, the other"
+                f" machine's version kept as: {stem}. Delete it if you do not need it"
+            ),
+            ogs.GitSync.message(r, False),
+        )
+        files = remote_files(self.remote)
+        self.assertNotIn(path, files)
+        self.assertIn(copy, files)
+        self.assertIn(f"- {path}: deleted here, remote version in {copy}", remote_message(self.remote))
+        self.assertSettled()
+
+    def test_resume_keeps_a_second_delete_of_a_repo_edit(self):
+        self.open_merge_on_a_repo_edit()
+        r = self.a.sync()
+        [(_, copy)] = r.deleted
+        self.assertDeleteKept(r, copy)
+
+    def test_resume_names_the_copy_an_earlier_resume_wrote(self):
+        self.open_merge_on_a_repo_edit()
+        s = self.a.syncer
+        copy = s.write_copy("filament/PETG.json", remote_file(self.remote, "filament/PETG.json").encode())
+        self.assertDeleteKept(self.a.sync(), copy)
 
     def test_resume_writes_a_copy_even_with_an_older_one(self):
         old = "filament/PETG (git conflict 2026-11-01 1200).json"

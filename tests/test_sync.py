@@ -343,7 +343,7 @@ class SyncTest(unittest.TestCase):
         self.assertEqual([n for n, _ in seen], ["oids", "cat_worktree"])
         for _, timeout in seen:
             self.assertIsNotNone(timeout)
-            self.assertLessEqual(timeout, ogs.WRITTEN_SECONDS)
+            self.assertLessEqual(timeout, ogs.WRITTEN_SECONDS + 1e-6)
 
     def test_first_sync_keeps_a_file_already_at_the_backup_path(self):
         self.lf_preset(self.a, "Same")

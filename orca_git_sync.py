@@ -5,7 +5,7 @@
 # name = "Git Sync"
 # description = "Sync user presets (printer, filament, process) through a git repo."
 # author = "Daniel Humpf"
-# version = "0.4.4"
+# version = "0.4.5"
 # ///
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Sync OrcaSlicer user presets through git. Pull on start, commit and push on save.
@@ -26,7 +26,7 @@ from pathlib import Path, PurePosixPath
 
 import orca
 
-VERSION = "0.4.4"
+VERSION = "0.4.5"
 PRESET_DIRS = ("filament", "process", "machine")
 TRACK_REF = "refs/ogs/remote"
 GIT_TIMEOUT = 60
@@ -59,6 +59,8 @@ def sparse_patterns(subdirs=False):
 # Suffix for an edited leftover file moved out of git's way during a merge.
 ASIDE = ".ogs-aside"
 OWNED_ASIDES = "ogs-asides.json"
+MERGE_DELETES = "ogs-merge-deletes"
+UNMERGED = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 
 # Fixed argv per call, so the host grants each one once. URL, branch and
 # identity live in the clone's config.worktree, text goes on stdin.
@@ -152,6 +154,32 @@ def credential_helper(system=None, exists=os.path.exists):
         return "libsecret"
     # No keyring helper: memory only, the token is asked again after a logout.
     return "cache --timeout=2592000"
+
+
+def same_copy(copy, theirs, new, old):
+    """True when copy is theirs as write_copy wrote it, with the name changed from old to new."""
+    if copy is None or theirs is None:
+        return False
+    if same_text(copy, theirs):
+        return True
+    try:
+        a, b = json.loads(copy), json.loads(theirs)
+    except ValueError:
+        return False
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    for key in ("name", "print_settings_id", "printer_settings_id"):
+        if a.get(key) == new:
+            a[key] = old
+    ids = a.get("filament_settings_id")
+    if isinstance(ids, list) and ids and ids[0] == new:
+        ids[0] = old
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def shown(copy):
+    """A copy's name as the user finds it: the folder inside the preset folder, no .json."""
+    return copy.split("/", 1)[-1].removesuffix(".json")
 
 
 def is_preset(path, subdirs=False):
@@ -264,6 +292,7 @@ class SyncResult:
     offline: bool = False
     error: str = ""
     skipped: list = field(default_factory=list)
+    deleted: list = field(default_factory=list)
     sticky: bool = False
 
     def summary(self):
@@ -278,6 +307,10 @@ class SyncResult:
             parts.append(f"pulled {len(self.pulled)}")
         if self.conflicts:
             parts.append(f"{len(self.conflicts)} conflict(s), both versions kept")
+        if self.deleted:
+            n, m = len(self.deleted), len([c for _, c in self.deleted if c])
+            kept = "" if not m else ", the other machine's version kept" + ("" if m == n else f" for {m}")
+            parts.append(f"{n} deleted here{kept}")
         if self.pushed:
             parts.append("pushed")
         if self.skipped:
@@ -356,6 +389,7 @@ class Syncer:
         # git runs here. A .git file points at the clone, so git finds it without env or argv.
         self.run_dir = self.git_dir.with_name(self.git_dir.name + "-run")
         self.skipped = []
+        self.deleted = []
         self.subdirs = self.settings["include_subdirs"] in (True, "true")
         self.sticky = False
         self.adopted = []
@@ -590,7 +624,9 @@ class Syncer:
             self.run(name, stdin=batch)
 
     def stage(self):
-        self.run_batched("add", [f":(literal){path}\0".encode() for path in self.changes()])
+        # A delete already staged has no path left for git add to match.
+        done = {e[3:] for e in self.status() if e[:2] == "D " and not os.path.lexists(self.work_tree / e[3:])}
+        self.run_batched("add", [f":(literal){path}\0".encode() for path in self.changes() if path not in done])
 
     def staged(self):
         """True when the index differs from HEAD on any path."""
@@ -747,15 +783,16 @@ class Syncer:
         tmp.write_bytes(data)
         os.replace(tmp, target)
 
-    @staticmethod
-    def has_copy(rel, fresh):
-        """A copy of rel among the paths this merge added, not one an older merge committed."""
+    def fresh_copy(self, rel, fresh, theirs):
+        """A copy of theirs among the paths this merge added, not one an older merge committed."""
         p = PurePosixPath(rel)
         start, end = f"{p.stem} (git conflict ", f"){p.suffix}"
-        return any(
-            PurePosixPath(c).parent == p.parent and PurePosixPath(c).name.startswith(start) and c.endswith(end)
-            for c in fresh
-        )
+        for c in sorted(fresh):
+            q = PurePosixPath(c)
+            if q.parent == p.parent and q.name.startswith(start) and c.endswith(end):
+                if same_copy(self.on_disk(c), theirs, q.stem, p.stem):
+                    return c
+        return None
 
     def write_copy(self, rel, data):
         # Repo paths use / on every OS, so the copy matches what git lists.
@@ -872,6 +909,11 @@ class Syncer:
             self.own_asides(self.owned_asides() - set(aside))
         return [p for p in changed if not same_text(local.get(p), both.get(p, b""))], resolved
 
+    def merge_deletes(self):
+        path = self.git_dir / MERGE_DELETES
+        text = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+        return {p for p in text.split("\n") if p}
+
     def finish_merge(self, found, resume):
         # Only regular preset files are written. Links, submodules and other paths go to take_remote.
         presets = {
@@ -881,14 +923,21 @@ class Syncer:
         }
         outside = {p: os.path.lexists(self.work_tree / p) for p in found if p not in presets}
         if not resume:
+            (self.git_dir / MERGE_DELETES).unlink(missing_ok=True)
             # -X ours never leaves conflict markers in a preset file. Orca
             # deletes a preset file it cannot parse.
             proc = self.run("merge", check=False)
             if proc.returncode != 0 and not (self.git_dir / "MERGE_HEAD").exists():
                 raise GitError(f"git merge: {proc.stderr.decode(errors='replace').strip()}")
-        resolved, lines = [], []
+        resolved, lines, deleted = [], [], []
         if found:
-            fresh = {e[3:] for e in self.status() if e[0] in "?A"} if resume else set()
+            entries = self.status() if resume else []
+            fresh = {e[3:] for e in entries if e[0] in "?A"}
+            # The merge leaves each preset it handles on disk or staged, so one missing was deleted while the
+            # merge was open. Skip-worktree entries never show in status.
+            conflicted = {e[3:] for e in entries if e[:2] in UNMERGED or e[1] == "D"}
+            # Staging hides such a delete from status, so it is kept on file until the merge commits.
+            conflicted |= self.merge_deletes() if resume else set()
             names = [oid for stages in presets.values() for _mode, oid in stages.values()]
             data = self.blobs(sorted(names))
             sides, disks = {}, {}
@@ -900,6 +949,17 @@ class Syncer:
             written = self.written(unsure) if resume else {}
             for path in sorted(presets):
                 (ours, theirs), disk = sides[path], disks[path]
+                if (
+                    disk is None
+                    and path in conflicted
+                    and self.safe_path(path)
+                    and not os.path.lexists(self.work_tree / path)
+                ):
+                    copy = None
+                    if theirs is not None:
+                        copy = self.fresh_copy(path, fresh, theirs) or self.write_copy(path, theirs)
+                    deleted.append((path, copy))
+                    continue
                 # A file saved while the merge was open differs from all the merge left behind. Git's
                 # own bytes compare exactly, the sides by text since git may convert their line ends.
                 edited = resume and disk is not None and disk != written.get(path) and not same_any(disk, ours, theirs)
@@ -911,30 +971,37 @@ class Syncer:
                 if not edited and keep is not None:
                     self.write(path, keep)
                 if theirs is not None and (ours is not None or edited):
-                    if not same_any(keep, theirs) and not self.has_copy(path, fresh):
+                    if not same_any(keep, theirs) and not self.fresh_copy(path, fresh, theirs):
                         resolved.append((path, self.write_copy(path, theirs)))
                 else:
                     resolved.append((path, None))
             lines = [f"- {p}: remote version in {c}" if c else f"- {p}: kept, delete undone" for p, c in resolved]
+            lines += [f"- {p}: deleted here" + (f", remote version in {c}" if c else "") for p, c in deleted]
             lines += self.take_remote({p: s for p, s in found.items() if p not in presets})
             for path, existed in outside.items():
                 if not existed and (self.work_tree / path).is_file():
                     (self.work_tree / path).unlink()
         if found or resume:
+            self.replace_text(self.git_dir / MERGE_DELETES, "".join(f"{p}\n" for p, _ in deleted))
             self.stage()
             if (self.git_dir / "MERGE_HEAD").exists() or self.staged():
-                self.run("commit", stdin=commit_message("presets: merge, kept both versions", lines))
+                title = "presets: merge, kept both versions" if resolved else "presets: merge"
+                self.run("commit", stdin=commit_message(title, lines))
+        if not (self.git_dir / "MERGE_HEAD").exists():
+            (self.git_dir / MERGE_DELETES).unlink(missing_ok=True)
+        self.deleted += deleted
         return resolved
 
     def sync(self):
         with self.lock:
-            result = SyncResult()
+            result, self.deleted = SyncResult(), []
             self.adopted = []
             try:
                 self.sync_into(result)
             except (GitError, OSError, subprocess.TimeoutExpired) as e:
                 result.error = str(e)
             result.skipped = list(self.skipped)
+            result.deleted = list(self.deleted)
             result.sticky = self.sticky
             result.conflicts = self.adopted + result.conflicts
             return result
@@ -1225,8 +1292,8 @@ class GitSync(orca.script.ScriptPluginCapabilityBase):
         self.last = result.summary()
         text = self.message(result, startup)
         self.log(text)
-        if result.error or result.conflicts or result.pulled:
-            warn = bool(result.error or result.conflicts)
+        if result.error or result.conflicts or result.pulled or result.deleted:
+            warn = bool(result.error or result.conflicts or any(c for _, c in result.deleted))
             # Orca 2.5.0 crashes on a notification before the plater exists, so startup only queues it.
             if startup:
                 self.pending = (text, warn)
@@ -1247,9 +1314,13 @@ class GitSync(orca.script.ScriptPluginCapabilityBase):
     @staticmethod
     def message(result, startup):
         text = result.summary()
-        copies = [Path(c).stem for _, c in result.conflicts if c]
+        copies = [shown(c) for _, c in result.conflicts if c]
         if copies:
             text += ". Kept the other version as: " + ", ".join(copies) + ". Compare and delete the one you do not want"
+        kept = [shown(c) for _, c in result.deleted if c]
+        if kept:
+            text += ". Deleted here, the other machine's version kept as: " + ", ".join(kept)
+            text += ". Delete it if you do not need it"
         if startup and result.pulled:
             text += ". Restart Orca if a pulled preset does not show"
         return text

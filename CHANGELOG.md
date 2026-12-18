@@ -2,6 +2,15 @@
 
 The section for a version becomes its GitHub release notes and, as plain sentences, its Orca Cloud changelog. Keep each paragraph on one line and write each table cell as a sentence.
 
+## 0.4.5
+
+A preset you delete while a sync is stopped halfway through a merge now stays deleted. Before, the next sync brought it back and pushed it again.
+
+| | |
+|---|---|
+| Interrupted merges | a preset you delete while a merge is left open, for example after Orca closed mid-sync, stays deleted when the next sync finishes the merge. If the other machine edited that preset, its version is kept as the `(git conflict ...)` copy and the sync message says it was deleted here and names the copy |
+| Messages | a sync that keeps such a delete shows a notification. A copy in a subfolder is named with its folder, such as `base/PETG (git conflict ...)` |
+
 ## 0.4.4
 
 Git Sync can now sync presets in subfolders, such as `filament/base/`, where Orca keeps filaments made with Create Filament. Thanks to sihawken and woisy00, whose pull request and fork this is built on.

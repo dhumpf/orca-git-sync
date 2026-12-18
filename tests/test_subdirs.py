@@ -43,6 +43,15 @@ class SubdirsTest(unittest.TestCase):
         for path in ("filament/a.json/b.json", "filament/../x.json", "filament//x.json", "filament/base/x.info"):
             self.assertFalse(ogs.is_preset(path, subdirs=True), path)
 
+    def test_the_message_names_a_copy_with_its_subfolder(self):
+        import orca_git_sync as ogs
+
+        r = ogs.SyncResult()
+        r.deleted = [("filament/base/A.json", "filament/base/A (git conflict x).json"), ("filament/B.json", None)]
+        text = ogs.GitSync.message(r, False)
+        self.assertIn("2 deleted here, the other machine's version kept for 1.", text)
+        self.assertTrue(text.endswith("kept as: base/A (git conflict x). Delete it if you do not need it"), text)
+
     def test_a_subfolder_preset_goes_both_ways(self):
         self.base(self.a, "My PLA", nozzle_temperature=["205"])
         (self.a.presets / "filament" / "base" / "My PLA.info").write_text("ids\n")
